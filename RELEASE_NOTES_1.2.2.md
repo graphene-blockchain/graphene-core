@@ -281,7 +281,7 @@ the host network, the bridge network with and without IPv6, and Docker Desktop.
 | Repository | Branch | Commit |
 |---|---|---|
 | [carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/release/1.2.2) | `release/1.2.2` | `graphene-1.2.2` |
-| [carbon-witness/graphene-fc](https://github.com/carbon-witness/graphene-fc/tree/release/1.2.2) | `release/1.2.2` | `475b778` |
+| [carbon-witness/graphene-fc](https://github.com/carbon-witness/graphene-fc/tree/release/1.2.2) | `release/1.2.2` | `5e1db8a` |
 | [carbon-witness/websocketpp](https://github.com/carbon-witness/websocketpp/tree/graphene) | `graphene` | `571a7b0` |
 | [carbon-witness/editline](https://github.com/carbon-witness/editline/tree/graphene) | `graphene` | `224e256` |
 | [carbon-witness/secp256k1-zkp](https://github.com/carbon-witness/secp256k1-zkp/tree/graphene) | `graphene` | `bd06794` |
@@ -322,8 +322,21 @@ Since 1.2.1 (the `graphene` branch), in order; the commit that last updated this
 - [`1bbfd7bc`](https://github.com/carbon-witness/graphene-core/commit/1bbfd7bceb864935cb259b5f941091d7e03f0286) Version 1.2.2
 - [`cf374600`](https://github.com/carbon-witness/graphene-core/commit/cf37460062cbd9105c2166e5bf38107ad765f796) docs: release notes for 1.2.2 (draft)
 - [`1f06e1af`](https://github.com/carbon-witness/graphene-core/commit/1f06e1afffbbeecaadccba12e254b8fe661a09c7) docs: README for 1.2.2, with a section on the P2P network
+- [`d788f97c`](https://github.com/carbon-witness/graphene-core/commit/d788f97c6f1966ee12383b6f4d0f5c3a90d587e7) docs: the release notes list the README commit
+- [`759c9859`](https://github.com/carbon-witness/graphene-core/commit/759c98593ef8e8f18696ec753e9a799b33e5837e) p2p: 5 seconds for a peer to answer the request for sync item ids
+- [`cea8e242`](https://github.com/carbon-witness/graphene-core/commit/cea8e242a03ad9c3d936c8d6b72d1458eddeeb82) p2p: no retry of a connect the node aborted itself
+- [`daf8db5c`](https://github.com/carbon-witness/graphene-core/commit/daf8db5c3923e54ff20db57b4e968e8666572260) p2p: a Windows node tells its peers platform win32, not other
+- [`67530429`](https://github.com/carbon-witness/graphene-core/commit/67530429bf90f0e23a65bc4f32b6e466b08f66b7) gui 1.0.1: Transport column, status bar, versions in the window title
+- [`cea4d7f1`](https://github.com/carbon-witness/graphene-core/commit/cea4d7f12bbfe2340a0af37ef3551ddea14c30de) gui: the status bar starts with the app's version, without the P2P port
+- [`fe8bd036`](https://github.com/carbon-witness/graphene-core/commit/fe8bd036156f266d105bc63bbc145dcdfb810f96) fc: a stable IPv6 address instead of a temporary one on Windows too; gui: zoom, IPv6 seeds
+- [`6e5aec53`](https://github.com/carbon-witness/graphene-core/commit/6e5aec531dcfc4e6b1aa67b2d89e93e6c6082255) gui: Add seed takes tls://host:port and ?sni=name, as the node does
+- [`1acd1dbc`](https://github.com/carbon-witness/graphene-core/commit/1acd1dbc0040b0772d89cdee67d4b866880c6dcd) gui: the Add seed error under the field, no versions under Settings, zoom as [-] 100% [+]
+- [`42e16670`](https://github.com/carbon-witness/graphene-core/commit/42e166708849ba2886362662bd22a1fea505ee30) p2p: no NAT64 addresses where IPv4 works
+- [`feea0c0a`](https://github.com/carbon-witness/graphene-core/commit/feea0c0a245573b374f060ffec09eddfa394ca6c) p2p: a second address of a connected node is not retried every 30 seconds
+- [`15b643cb`](https://github.com/carbon-witness/graphene-core/commit/15b643cb6b1e7a1f04720ef804c00080985bb390) docs: a restart right after a network failure can wait for the P2P port, in the known limitations
 
 **graphene-fc**
 - [`57dc6c6`](https://github.com/carbon-witness/graphene-fc/commit/57dc6c638bef576040cb9a90cff1093677415b7c) ip: addresses and endpoints of either family, IPv4 or IPv6
 - [`0d1c824`](https://github.com/carbon-witness/graphene-fc/commit/0d1c82439253bfdec5965218ca116e66383ce1e1) tcp: sockets, listening and resolving for IPv6
 - [`475b778`](https://github.com/carbon-witness/graphene-fc/commit/475b7781840e7347e5ebb88059bf748488fcf07e) network: the local address the system would use towards a host
+- [`5e1db8a`](https://github.com/carbon-witness/graphene-fc/commit/5e1db8aa5706d3e996ba086d61068908f534d207) network: a stable IPv6 address instead of a temporary one on Windows too
