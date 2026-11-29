@@ -344,6 +344,8 @@ Since 1.2.1 (the `graphene` branch), in order; the commit that last updated this
 - [`15b643cb`](https://github.com/carbon-witness/graphene-core/commit/15b643cb6b1e7a1f04720ef804c00080985bb390) docs: a restart right after a network failure can wait for the P2P port, in the known limitations
 - [`2d9c2485`](https://github.com/carbon-witness/graphene-core/commit/2d9c2485aedbfb830bac62ed09fe5e44752bf49a) docs: the release notes list the commits of November 27-28 and fc 5e1db8a
 - [`87e80977`](https://github.com/carbon-witness/graphene-core/commit/87e80977c396ed4be81f325b6481faab8a4ae6a4) docs: diagrams of how a connection picks IPv6 or IPv4 and TLS or plain, in the 1.2.2 notes
+- [`82891567`](https://github.com/carbon-witness/graphene-core/commit/8289156731cc20296d7846abece66e2fc45c8445) docs: the release notes list the commits since the last list update
+- [`058e51fc`](https://github.com/carbon-witness/graphene-core/commit/058e51fcf667ac4bc46b667692f70759214f42cf) build: a build tag in the build string, carbon for builds of carbon-witness/graphene-core
 
 **graphene-fc**
 - [`57dc6c6`](https://github.com/carbon-witness/graphene-fc/commit/57dc6c638bef576040cb9a90cff1093677415b7c) ip: addresses and endpoints of either family, IPv4 or IPv6
