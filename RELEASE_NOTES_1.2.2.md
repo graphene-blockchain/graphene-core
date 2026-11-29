@@ -52,6 +52,7 @@ The app is **Graphene Node GUI 1.0.1** (was 1.0.0):
 - **Add seed** takes `tls://host:port` and `?sni=name`, as `seed-node` does; it took only `host:port`. Why an address
   is not taken is shown under the field, not at the top of the window.
 - The versions moved from the bottom of Settings to the window title and the status bar.
+- A peer whose build string has a build tag (below) shows its release as "1.2.2 carbon-build".
 
 The Windows node told its peers `platform: other`: the platform was detected by `_MSC_VER`, and the build is MinGW. It
 now says `win32` (with `bitness: 64`), as MSVC builds did.
@@ -230,6 +231,9 @@ the host network, the bridge network with and without IPv6, and Docker Desktop.
 - The tests workflow builds and runs `app_test`, `cli_test` and fc's `any_ip_test` on pushes to work branches and on
   pull requests; `chain_test` runs on manual starts and for release tags. The docker and windows workflows build only
   the binaries.
+- **Build tag.** The CMake option `GRAPHENE_BUILD_TAG` puts who built the node into its build string, between the
+  version and the commit: `1.2.2-carbon-1a2b3c4d`, also in the user agent peers see. The docker and windows workflows
+  set it to `carbon` in carbon-witness/graphene-core only; other builds keep `1.2.2-<commit>`.
 - A push to a `release/` branch publishes the image to ghcr.io as `release-X.Y.Z` and `sha-<commit>`, to try it on test
   nodes before the tag. Docker Hub, `latest` and the GitHub release stay with the tags.
 
