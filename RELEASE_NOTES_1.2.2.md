@@ -338,6 +338,8 @@ Since 1.2.1 (the `graphene` branch), in order; the commit that last updated this
 - [`42e16670`](https://github.com/carbon-witness/graphene-core/commit/42e166708849ba2886362662bd22a1fea505ee30) p2p: no NAT64 addresses where IPv4 works
 - [`feea0c0a`](https://github.com/carbon-witness/graphene-core/commit/feea0c0a245573b374f060ffec09eddfa394ca6c) p2p: a second address of a connected node is not retried every 30 seconds
 - [`15b643cb`](https://github.com/carbon-witness/graphene-core/commit/15b643cb6b1e7a1f04720ef804c00080985bb390) docs: a restart right after a network failure can wait for the P2P port, in the known limitations
+- [`2d9c2485`](https://github.com/carbon-witness/graphene-core/commit/2d9c2485aedbfb830bac62ed09fe5e44752bf49a) docs: the release notes list the commits of November 27-28 and fc 5e1db8a
+- [`87e80977`](https://github.com/carbon-witness/graphene-core/commit/87e80977c396ed4be81f325b6481faab8a4ae6a4) docs: diagrams of how a connection picks IPv6 or IPv4 and TLS or plain, in the 1.2.2 notes
 
 **graphene-fc**
 - [`57dc6c6`](https://github.com/carbon-witness/graphene-fc/commit/57dc6c638bef576040cb9a90cff1093677415b7c) ip: addresses and endpoints of either family, IPv4 or IPv6
