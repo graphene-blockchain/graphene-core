@@ -1,7 +1,7 @@
 # graphene-core 1.2.2
 
-**Date:** not released yet (draft; the date is set with the tag)
-**Branch:** `release/1.2.2` ([carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/release/1.2.2)), to be merged into `graphene`
+**Date:** November 29, 2026
+**Branch:** `graphene` ([carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/graphene))
 **Tag:** `graphene-1.2.2`
 **Previous version:** 1.2.1 — tag `graphene-1.2.1` (October 7, 2026), [release notes](RELEASE_NOTES_1.2.1.md)
 
@@ -288,7 +288,7 @@ the host network, the bridge network with and without IPv6, and Docker Desktop.
 
 | Repository | Branch | Commit |
 |---|---|---|
-| [carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/release/1.2.2) | `release/1.2.2` | `graphene-1.2.2` |
+| [carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/graphene) | `graphene` | `graphene-1.2.2` |
 | [carbon-witness/graphene-fc](https://github.com/carbon-witness/graphene-fc/tree/release/1.2.2) | `release/1.2.2` | `5e1db8a` |
 | [carbon-witness/websocketpp](https://github.com/carbon-witness/websocketpp/tree/graphene) | `graphene` | `571a7b0` |
 | [carbon-witness/editline](https://github.com/carbon-witness/editline/tree/graphene) | `graphene` | `224e256` |
