@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="390" viewBox="0 0 820 390" font-family="Inter, 'Segoe UI', Roboto, Arial, sans-serif" font-size="15">
+  <defs>
+    <marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2F6FEB"/>
+    </marker>
+    <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8A94A6"/>
+    </marker>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#1F2937" flood-opacity="0.12"/>
+    </filter>
+    <linearGradient id="gNew" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F3F7FF"/><stop offset="1" stop-color="#E3ECFF"/>
+    </linearGradient>
+    <linearGradient id="gOld" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F8F9FB"/><stop offset="1" stop-color="#ECEEF2"/>
+    </linearGradient>
+  </defs>
+  <rect width="820" height="390" fill="#ffffff"/>
+  <text x="410" y="44" text-anchor="middle" font-size="22" font-weight="700" fill="#111827">IPv6 or IPv4: how a connection is made</text>
+  <g transform="translate(0,30)">
+
+  <!-- lines -->
+  <g fill="none" stroke-width="3" stroke-linecap="round">
+    <path d="M222,80 H448 A12,12 0 0 1 460,92 V128 A12,12 0 0 0 472,140 H598" stroke="#2F6FEB" marker-start="url(#a6)" marker-end="url(#a6)"/>
+    <path d="M222,100 H428 A12,12 0 0 1 440,112 V148 A12,12 0 0 0 452,160 H598" stroke="#8A94A6" stroke-dasharray="9 6" marker-start="url(#a4)" marker-end="url(#a4)"/>
+    <path d="M222,270 H448 A12,12 0 0 0 460,258 V232 A12,12 0 0 1 472,220 H598" stroke="#8A94A6" marker-start="url(#a4)" marker-end="url(#a4)"/>
+  </g>
+
+  <!-- boxes -->
+  <g filter="url(#sh)" stroke-width="1.5">
+    <rect x="40" y="56" width="180" height="68" rx="12" fill="url(#gNew)" stroke="#2F6FEB"/>
+    <rect x="40" y="236" width="180" height="68" rx="12" fill="url(#gOld)" stroke="#8A94A6"/>
+    <rect x="600" y="100" width="180" height="160" rx="14" fill="url(#gNew)" stroke="#2F6FEB"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="130" y="88" font-size="17" font-weight="700" fill="#1E3A8A">Node 1.2.2</text>
+    <text x="130" y="109" font-size="13" fill="#4B5D86">IPv4 + IPv6</text>
+    <text x="130" y="268" font-size="17" font-weight="700" fill="#374151">Old node</text>
+    <text x="130" y="289" font-size="13" fill="#6B7280">1.2.1 and earlier</text>
+    <text x="690" y="176" font-size="17" font-weight="700" fill="#1E3A8A">Node 1.2.2</text>
+    <text x="690" y="197" font-size="13" fill="#4B5D86">IPv4 + IPv6</text>
+  </g>
+
+  <!-- labels -->
+  <text x="240" y="70" font-weight="600" fill="#2F6FEB">IPv6 if both have it</text>
+  <text x="240" y="122" font-weight="600" fill="#6B7280">otherwise IPv4</text>
+  <text x="240" y="260" font-weight="600" fill="#6B7280">IPv4 only (as before)</text>
+  </g>
+</svg>

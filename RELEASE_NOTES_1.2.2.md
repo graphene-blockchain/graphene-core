@@ -94,6 +94,8 @@ peers still work.
 
 ### A node with IPv4 and IPv6
 
+![IPv6 or IPv4: how a connection is made](images/p2p/ipv6-ipv4-choice.svg)
+
 The endpoints a node lists in its hello are kept together in the peer database (`alternate_endpoints`). The connect
 loop tries IPv6 records first and skips a record while a connection to another endpoint of the same node is open or
 opening. A node with both is connected once, over IPv6; its IPv4 address is tried too when the IPv6 connection is not
@@ -174,6 +176,8 @@ through. P2P connections can now run over TLS on the same port:
 - A client tries TLS; an old server answers with its stcp key, and the client reconnects plainly and remembers the
   address as plain. The hello carries `"p2p_transports": ["tls"]`, so such a peer is connected over TLS again once it
   upgrades.
+
+![TLS or plain: how a connection is made](images/p2p/tls-choice.svg)
 
 ```
 p2p-tls = auto            # default; always: TLS only; off: like an old node
