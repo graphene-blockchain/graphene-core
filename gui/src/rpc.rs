@@ -259,14 +259,22 @@ const RELEASE_FC_TIMES: [(i64, &str, &str); 5] = [
 ];
 
 /// The release a peer runs and the graphene-core commit it was built from. From 1.2.1 on, the user agent ends
-/// with the build string ("... 1.2.1-286e0801"); older releases are recognised by their fc revision time, and
-/// by the user agent: up to 1.1 the node called itself BitShares. "?" marks what cannot be told.
+/// with the build string ("... 1.2.1-286e0801"); a build tag between the version and the commit names who built
+/// it ("1.2.2-carbon-1a2b3c4d" is shown as "1.2.2 carbon-build"). Older releases are recognised by their fc
+/// revision time, and by the user agent: up to 1.1 the node called itself BitShares. "?" marks what cannot be
+/// told.
 pub fn peer_version(user_agent: &str, fc_time: i64) -> (String, String) {
     if let Some(build) = user_agent.strip_prefix(GRAPHENE_AGENT).map(str::trim).filter(|b| !b.is_empty()) {
-        return match build.rsplit_once('-') {
-            Some((v, commit)) => (v.to_string(), commit.to_string()),
-            None => (build.to_string(), "?".into()),
+        // the commit is the last part when it is hex; a build without git has none
+        let (v, commit) = match build.rsplit_once('-') {
+            Some((v, commit)) if !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit()) => (v, commit),
+            _ => (build, "?"),
         };
+        let v = match v.split_once('-') {
+            Some((release, tag)) => format!("{release} {tag}-build"),
+            None => v.to_string(),
+        };
+        return (v, commit.to_string());
     }
     if let Some((_, v, commit)) = RELEASE_FC_TIMES.iter().find(|(t, _, _)| *t == fc_time) {
         return (v.to_string(), commit.to_string());
@@ -350,6 +358,8 @@ mod tests {
             format!("{v} {b}")
         };
         assert_eq!(v("Graphene Reference Implementation 1.2.1-286e0801", 0), "1.2.1 286e0801");
+        assert_eq!(v("Graphene Reference Implementation 1.2.2-carbon-1a2b3c4d", 0), "1.2.2 carbon-build 1a2b3c4d");
+        assert_eq!(v("Graphene Reference Implementation 1.2.2-carbon", 0), "1.2.2 carbon-build ?");
         assert_eq!(v("Graphene Reference Implementation", 1790499127), "1.2.0 carbon-build d5a98f9a");
         assert_eq!(v("Graphene Reference Implementation", 1790609551), "1.2.0 9a37e5a9");
         assert_eq!(v("BitShares Reference Implementation", 1789991063), "1.1 fd7c7dff");

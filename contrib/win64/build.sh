@@ -4,7 +4,8 @@
 #   contrib/win64/build-deps.sh /path/to/deps      # once
 #   contrib/win64/build.sh /path/to/deps [BUILD_DIR] [TARGET...]
 #
-# BUILD_DIR defaults to ./build-win64, TARGET to witness_node.
+# BUILD_DIR defaults to ./build-win64, TARGET to witness_node. GRAPHENE_BUILD_TAG in the
+# environment goes into the build string (1.2.2-carbon-<commit>).
 set -euo pipefail
 
 SRC_DIR="$(realpath "$(dirname "$(realpath "$0")")/../..")"
@@ -19,5 +20,6 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
    -DCMAKE_PREFIX_PATH="$WIN64_DEPS" \
    -DOPENSSL_ROOT_DIR="$WIN64_DEPS" -DOPENSSL_USE_STATIC_LIBS=ON \
    -DBoost_USE_STATIC_LIBS=ON -DBoost_USE_STATIC_RUNTIME=ON \
-   -DCURL_STATICLIB=ON
+   -DCURL_STATICLIB=ON \
+   -DGRAPHENE_BUILD_TAG="${GRAPHENE_BUILD_TAG:-}"
 cmake --build "$BUILD_DIR" -j"${JOBS:-$(nproc)}" --target "${TARGETS[@]}"

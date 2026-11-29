@@ -45,6 +45,9 @@ jobs:
       # A release branch is pushed to ghcr.io only, as release-X.Y.Z and sha-<commit>, to try it on
       # test nodes before the tag; no Docker Hub, no latest, no release
       TEST_IMAGE: ${{ startsWith(github.ref, 'refs/heads/release/') }}
+      # Builds of this repository say so in their build string (1.2.2-carbon-<commit>); the same
+      # workflow in another repository builds without the tag
+      GRAPHENE_BUILD_TAG: ${{ github.repository_owner == 'carbon-witness' && 'carbon' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -113,6 +116,7 @@ jobs:
       - uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: GRAPHENE_BUILD_TAG=${{ env.GRAPHENE_BUILD_TAG }}
           push: ${{ env.PUBLISH == 'true' || env.TEST_IMAGE == 'true' }}
           load: ${{ env.PUBLISH != 'true' && env.TEST_IMAGE != 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -133,6 +137,7 @@ jobs:
       - uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: GRAPHENE_BUILD_TAG=${{ env.GRAPHENE_BUILD_TAG }}
           target: debug-symbols
           outputs: type=local,dest=debug-symbols
           cache-from: type=gha

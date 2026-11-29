@@ -46,6 +46,8 @@ RUN for m in libraries/fc libraries/fc/vendor/editline \
 # Jobs default to the number of CPUs; lower it on small machines, every compiler
 # process of the heavy translation units needs 1.5-2 GB of memory.
 ARG JOBS
+# Who built the node, in its build string (1.2.2-carbon-<commit>); empty for none
+ARG GRAPHENE_BUILD_TAG=
 # The ccache directory is a cache mount; CI carries it between runs (see
 # .github/workflows/docker.yml), so a commit rebuilds only what it changed.
 ENV CCACHE_DIR=/root/.cache/ccache CCACHE_MAXSIZE=2G
@@ -56,7 +58,8 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
       -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O3 -g -DNDEBUG" \
       -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O3 -g -DNDEBUG" \
       -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-      -DCMAKE_LINKER_TYPE=MOLD && \
+      -DCMAKE_LINKER_TYPE=MOLD \
+      -DGRAPHENE_BUILD_TAG="${GRAPHENE_BUILD_TAG}" && \
     cmake --build /build --parallel ${JOBS:-$(nproc)} \
       --target witness_node cli_wallet get_dev_key && \
     ccache -s && \

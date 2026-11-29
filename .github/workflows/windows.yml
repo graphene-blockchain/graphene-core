@@ -40,6 +40,9 @@ jobs:
       DEPS: ${{ github.workspace }}/../win64-deps
       WINEDEBUG: -all
       CCACHE_DIR: ${{ github.workspace }}/../ccache
+      # Builds of this repository say so in their build string (1.2.2-carbon-<commit>); the same
+      # workflow in another repository builds without the tag
+      GRAPHENE_BUILD_TAG: ${{ github.repository_owner == 'carbon-witness' && 'carbon' || '' }}
       CCACHE_MAXSIZE: 2G
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
