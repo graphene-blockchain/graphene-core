@@ -46,6 +46,7 @@ async function setLanguage(lang) {
   document.documentElement.lang = lang;
   document.querySelectorAll("[data-i18n]").forEach((el) => (el.textContent = t(el.dataset.i18n)));
   document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => (el.placeholder = t(el.dataset.i18nPlaceholder)));
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => (el.title = t(el.dataset.i18nTitle)));
   if (status) renderStatus(status);
   renderJournalStatus();
   renderJournal(true);
@@ -168,6 +169,23 @@ function renderStatus(s) {
   $("peer-count").textContent = s.peers ? fmt(s.peers.length) : (running && s.peers_note) || "—";
   renderPeers(s);
   renderSeeds(s);
+  renderStatusBar(s);
+}
+
+// ---------- status bar and window title ----------
+// "Graphene Node GUI 1.0.1 · witness_node 1.2.2-cea8e242 · peers 3 (TLS 1) · IPv4 + IPv6"
+let versions = [null, null]; // [gui, node]
+function renderStatusBar(s) {
+  const [gui, node] = versions;
+  const parts = [];
+  if (gui) parts.push(`Graphene Node GUI ${gui}`);
+  parts.push(node ? `witness_node ${node}` : t("status.node_unknown"));
+  if (s && s.pid != null && s.peers) {
+    parts.push(t("status.peers", { n: s.peers.length, tls: s.peers.filter((p) => p.transport.startsWith("TLS")).length }));
+  }
+  if (s && s.pid != null && s.net && s.net.ipv6_usable != null)
+    parts.push(t(s.net.ipv6_usable ? "status.ipv4_ipv6" : "status.ipv6_off"));
+  $("statusbar").textContent = parts.join(" · ");
 }
 
 // ---------- peers ----------
@@ -194,7 +212,7 @@ function renderPeers(s) {
   body.replaceChildren(...[...peers].sort((a, b) => a.connected_since - b.connected_since).map((p) => {
     const tr = document.createElement("tr");
     for (const v of [p.addr, t(p.inbound ? "peers.inbound" : "peers.outbound"), p.version || "?", p.build || "?",
-                     p.platform || "—", fmt(p.head_block), ago(p.connected_since), ago(p.last_received),
+                     p.platform || "—", p.transport || "—", fmt(p.head_block), ago(p.connected_since), ago(p.last_received),
                      bytes(p.bytes_received), bytes(p.bytes_sent)]) {
       const td = document.createElement("td");
       td.textContent = v;
@@ -239,12 +257,19 @@ function renderSeeds(s) {
   }));
 }
 
+function seedError(text) {
+  $("seed-error").textContent = text || "";
+  $("seed-error").classList.toggle("hidden", !text);
+}
 $("seed-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const addr = $("seed-addr").value.trim();
-  await call("add_seed", { addr });
+  // Shown under the field, not in the alert at the top, which may be scrolled out of sight
+  try { await invoke("add_seed", { addr }); } catch (err) { seedError(String(err)); return; }
+  seedError("");
   $("seed-addr").value = "";
 });
+$("seed-addr").addEventListener("input", () => seedError(""));
 
 $("btn-start").onclick = () => invoke("node_start").catch(() => {}); // a failure opens an error box
 $("btn-stop").onclick = () => call("node_stop");
@@ -380,10 +405,13 @@ async function loadSettings() {
   return s;
 }
 
-// "Graphene Node 1.0.0 · witness_node 1.2.1-d80c6afe", also in the files' properties
+// "Graphene Node GUI 1.0.1 · witness_node 1.2.2-cea8e242": in the window title and in the status bar
 async function showVersions() {
-  const [gui, node] = await invoke("get_versions").catch(() => [null, null]);
-  if (gui) $("versions").textContent = t("about.versions", { gui, node: node || "—" });
+  versions = await invoke("get_versions").catch(() => [null, null]);
+  const [gui, node] = versions;
+  if (!gui) return;
+  window.__TAURI__.window.getCurrentWindow().setTitle(t("about.versions", { gui, node: node || "—" })).catch(() => {});
+  renderStatusBar(status);
 }
 form.rpc_endpoint.addEventListener("input", () => $("rpc-warning").classList.toggle("hidden", rpcIsLocal(form.rpc_endpoint.value)));
 form.addEventListener("submit", async (e) => {
@@ -408,6 +436,37 @@ form.addEventListener("submit", async (e) => {
       await ask(t("dlg.restart_after_save"), { title: "Graphene Node", kind: "info" }))
     call("node_restart");
 });
+
+// ---------- zoom ----------
+// [-] 100% [+] in the status bar and Ctrl +, Ctrl -, Ctrl 0, as in a browser. The webview's own zoom keys are off
+// (zoomHotkeysEnabled is false by default), so the figure in the status bar is always the real one.
+// Kept in the webview's storage, so the window opens at the last zoom.
+const ZOOM_STEPS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+let zoom = 100;
+function setZoom(pct) {
+  zoom = Math.min(200, Math.max(50, pct));
+  window.__TAURI__.webview.getCurrentWebview().setZoom(zoom / 100).catch(showError);
+  $("zoom-reset").textContent = `${zoom}%`;
+  try { localStorage.setItem("zoom", String(zoom)); } catch (e) { /* no storage: the zoom is not kept */ }
+}
+function stepZoom(dir) {
+  const next = dir > 0 ? ZOOM_STEPS.find((z) => z > zoom) : [...ZOOM_STEPS].reverse().find((z) => z < zoom);
+  if (next) setZoom(next);
+}
+$("zoom-in").onclick = () => stepZoom(1);
+$("zoom-out").onclick = () => stepZoom(-1);
+$("zoom-reset").onclick = () => setZoom(100);
+document.addEventListener("keydown", (e) => {
+  if (!e.ctrlKey || e.altKey || e.metaKey) return;
+  // "+" is Shift+"=" on the main keyboard; the numeric keypad gives "+" and "-" directly
+  if (e.key === "+" || e.key === "=") stepZoom(1);
+  else if (e.key === "-" || e.key === "_") stepZoom(-1);
+  else if (e.key === "0") setZoom(100);
+  else return;
+  e.preventDefault();
+});
+try { const saved = Number(localStorage.getItem("zoom")); if (ZOOM_STEPS.includes(saved) && saved !== 100) setZoom(saved); }
+catch (e) { /* no storage */ }
 
 // ---------- loop ----------
 async function tick() {

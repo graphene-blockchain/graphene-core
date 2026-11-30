@@ -82,10 +82,11 @@
   <section id="peers" class="page">
     <h3 data-i18n="seeds.title">Default seeds</h3>
     <form id="seed-form" class="toolbar">
-      <input id="seed-addr" required data-i18n-placeholder="seeds.placeholder" placeholder="host:port">
+      <input id="seed-addr" required data-i18n-placeholder="seeds.placeholder" placeholder="host:port or tls://host:port">
       <button class="primary" type="submit" data-i18n="seeds.add">Add seed</button>
       <span class="hint" data-i18n="seeds.hint"></span>
     </form>
+    <div id="seed-error" class="field-error hidden"></div>
     <table id="seed-table" class="blocks peers">
       <thead><tr>
         <th data-i18n="col.seed">Seed</th><th data-i18n="col.ip">IP</th><th data-i18n="col.source">Source</th>
@@ -100,7 +101,7 @@
       <thead><tr>
         <th data-i18n="col.address">Address</th><th data-i18n="col.direction">Direction</th>
         <th data-i18n="col.version">Version</th><th data-i18n="col.build">Build</th><th data-i18n="col.platform">Platform</th>
-        <th data-i18n="col.peer_head">Peer's block</th><th data-i18n="col.connected">Connected</th>
+        <th data-i18n="col.transport">Transport</th><th data-i18n="col.peer_head">Last block</th><th data-i18n="col.connected">Connected</th>
         <th data-i18n="col.last_recv">Last message</th><th data-i18n="col.received">Received</th><th data-i18n="col.sent">Sent</th>
       </tr></thead>
       <tbody></tbody>
@@ -119,9 +120,16 @@
       <p class="hint" data-i18n="settings.hint"></p>
       <div><button class="primary" type="submit" data-i18n="settings.save">Save</button> <span id="saved" class="hint"></span></div>
     </form>
-    <p class="hint versions" id="versions"></p>
   </section>
 </main>
+<footer class="statusbar">
+  <span id="statusbar"></span>
+  <span class="zoom">
+    <button id="zoom-out" data-i18n-title="zoom.out" title="Zoom out (Ctrl −)">−</button>
+    <button id="zoom-reset" data-i18n-title="zoom.reset" title="Actual size (Ctrl 0)">100%</button>
+    <button id="zoom-in" data-i18n-title="zoom.in" title="Zoom in (Ctrl +)">+</button>
+  </span>
+</footer>
 <script src="app.js"></script>
 </body>
 </html>

@@ -100,6 +100,8 @@ pub struct Peer {
     pub version: String,
     pub build: String,
     pub platform: String,
+    /// "TLSv1.3" or "plain"; empty for a node before 1.2.2, which does not say
+    pub transport: String,
     /// Unix seconds
     pub connected_since: i64,
     pub last_received: i64,
@@ -129,6 +131,7 @@ fn parse_peer(p: &Value) -> Peer {
         build: String::new(),
         user_agent: s("subver"),
         platform: s("platform"),
+        transport: s("transport"),
         connected_since: time("conntime"),
         last_received: time("lastrecv"),
         bytes_sent: n("bytessent"),
@@ -143,6 +146,21 @@ impl Peer {
         (self.version, self.build) = peer_version(&self.user_agent, fc_time);
         self
     }
+}
+
+/// The node's own P2P side, from network_node.get_info, for the status bar
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct NetInfo {
+    /// Whether the node has a working IPv6 address; None for a node before 1.2.2, which does not say
+    pub ipv6_usable: Option<bool>,
+}
+
+pub fn net_info(rpc: &mut Rpc) -> Result<NetInfo, String> {
+    Ok(parse_net_info(&rpc.call(json!("network_node"), "get_info", json!([]))?))
+}
+
+fn parse_net_info(v: &Value) -> NetInfo {
+    NetInfo { ipv6_usable: v.get("ipv6_usable").and_then(Value::as_bool) }
 }
 
 /// An endpoint the node knows of, from network_node.get_potential_peers
@@ -241,14 +259,22 @@ const RELEASE_FC_TIMES: [(i64, &str, &str); 5] = [
 ];
 
 /// The release a peer runs and the graphene-core commit it was built from. From 1.2.1 on, the user agent ends
-/// with the build string ("... 1.2.1-286e0801"); older releases are recognised by their fc revision time, and
-/// by the user agent: up to 1.1 the node called itself BitShares. "?" marks what cannot be told.
+/// with the build string ("... 1.2.1-286e0801"); a build tag between the version and the commit names who built
+/// it ("1.2.2-carbon-1a2b3c4d" is shown as "1.2.2 carbon-build"). Older releases are recognised by their fc
+/// revision time, and by the user agent: up to 1.1 the node called itself BitShares. "?" marks what cannot be
+/// told.
 pub fn peer_version(user_agent: &str, fc_time: i64) -> (String, String) {
     if let Some(build) = user_agent.strip_prefix(GRAPHENE_AGENT).map(str::trim).filter(|b| !b.is_empty()) {
-        return match build.rsplit_once('-') {
-            Some((v, commit)) => (v.to_string(), commit.to_string()),
-            None => (build.to_string(), "?".into()),
+        // the commit is the last part when it is hex; a build without git has none
+        let (v, commit) = match build.rsplit_once('-') {
+            Some((v, commit)) if !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit()) => (v, commit),
+            _ => (build, "?"),
         };
+        let v = match v.split_once('-') {
+            Some((release, tag)) => format!("{release} {tag}-build"),
+            None => v.to_string(),
+        };
+        return (v, commit.to_string());
     }
     if let Some((_, v, commit)) = RELEASE_FC_TIMES.iter().find(|(t, _, _)| *t == fc_time) {
         return (v.to_string(), commit.to_string());
@@ -306,12 +332,23 @@ mod tests {
         let p = parse_peer(&json!({"version": 0, "host": "1.2.3.4:1776", "info": {
             "addr": "1.2.3.4:1776", "inbound": false, "subver": "Graphene Reference Implementation",
             "platform": "linux", "conntime": "2026-10-04T10:00:00", "lastrecv": 1791108000,
-            "bytessent": 1200, "bytesrecv": "3400", "current_head_block_number": 55000000}}));
+            "bytessent": 1200, "bytesrecv": "3400", "current_head_block_number": 55000000,
+            "transport": "TLSv1.3"}}));
         assert_eq!(p.addr, "1.2.3.4:1776");
         assert!(!p.inbound);
         assert_eq!(p.connected_since, parse_time("2026-10-04T10:00:00").unwrap());
         assert_eq!(p.last_received, 1791108000);
         assert_eq!((p.bytes_sent, p.bytes_received, p.head_block), (1200, 3400, 55000000));
+        assert_eq!(p.transport, "TLSv1.3");
+    }
+
+    #[test]
+    fn reads_net_info() {
+        let n = parse_net_info(&json!({"listening_on": "[::]:1776", "ipv6_usable": true}));
+        assert_eq!(n.ipv6_usable, Some(true));
+        // a node before 1.2.2
+        let n = parse_net_info(&json!({"listening_on": "0.0.0.0:63594"}));
+        assert_eq!(n.ipv6_usable, None);
     }
 
     #[test]
@@ -321,6 +358,8 @@ mod tests {
             format!("{v} {b}")
         };
         assert_eq!(v("Graphene Reference Implementation 1.2.1-286e0801", 0), "1.2.1 286e0801");
+        assert_eq!(v("Graphene Reference Implementation 1.2.2-carbon-1a2b3c4d", 0), "1.2.2 carbon-build 1a2b3c4d");
+        assert_eq!(v("Graphene Reference Implementation 1.2.2-carbon", 0), "1.2.2 carbon-build ?");
         assert_eq!(v("Graphene Reference Implementation", 1790499127), "1.2.0 carbon-build d5a98f9a");
         assert_eq!(v("Graphene Reference Implementation", 1790609551), "1.2.0 9a37e5a9");
         assert_eq!(v("BitShares Reference Implementation", 1789991063), "1.1 fd7c7dff");
