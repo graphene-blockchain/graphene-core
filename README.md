@@ -24,7 +24,8 @@ Getting Started
 ---------------
 The current release is **1.2.2**: IPv6 for P2P connections, TLS for P2P connections on the same port, and reconnecting
 within minutes after an outage of the node's own network; see [RELEASE_NOTES_1.2.2.md](RELEASE_NOTES_1.2.2.md). The
-Windows node and app came with 1.2.1 ([RELEASE_NOTES_1.2.1.md](RELEASE_NOTES_1.2.1.md)). Since version 1.1, Graphene builds on a current toolchain: Ubuntu 26.04 LTS with GCC 15, CMake 4,
+Windows node and app came with 1.2.1 ([RELEASE_NOTES_1.2.1.md](RELEASE_NOTES_1.2.1.md)); [RELEASE_NOTES_1.2.0.md](RELEASE_NOTES_1.2.0.md) and
+[RELEASE_NOTES_1.1.md](RELEASE_NOTES_1.1.md) cover the previous releases. Since version 1.1, Graphene builds on a current toolchain: Ubuntu 26.04 LTS with GCC 15, CMake 4,
 Boost 1.90 and OpenSSL 3.5. Version 1.0 built only on Ubuntu 18.04–20.04.
 
 There are five ways to get a node, from the quickest to the most flexible:

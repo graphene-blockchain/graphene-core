@@ -1,9 +1,9 @@
 # graphene-core 1.2.2
 
-**Date:** November 29, 2026
-**Branch:** `graphene` ([carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/graphene))
+**Date:** December 1, 2026
+**Branch:** `graphene` ([graphene-blockchain/graphene-core](https://github.com/graphene-blockchain/graphene-core/tree/graphene))
 **Tag:** `graphene-1.2.2`
-**Previous version:** 1.2.1 — tag `graphene-1.2.1` (October 7, 2026), [release notes](RELEASE_NOTES_1.2.1.md)
+**Previous version:** 1.2.1 — tag `graphene-1.2.1` (October 10, 2026), [release notes](RELEASE_NOTES_1.2.1.md)
 
 ## Summary
 
@@ -21,6 +21,22 @@ graphene-core 1.2.2 is a P2P release:
 Consensus rules, block format and the chain database are unchanged. New nodes and old nodes work together in one
 network; the new P2P messages are ones old nodes skip.
 
+## Changed defaults
+
+An upgrade with the config left as it is changes three things:
+
+- **`0.0.0.0` listens on IPv6 too.** `p2p-endpoint = 0.0.0.0:1776` (also the default of the Docker image) now listens
+  on `[::]` and takes IPv4 and IPv6 connections on the same port; on a system without IPv6 it stays on `0.0.0.0`. To
+  keep a node IPv4-only, give it a specific IPv4 address or turn off IPv6 on the host. See [Listening](#listening).
+- **`p2p-tls = auto`.** The node takes TLS and plain connections on its P2P port and tries TLS first on outbound
+  connections, falling back to the plain protocol with an old peer. Without `p2p-tls-cert`/`p2p-tls-key` it makes a
+  self-signed certificate at startup. `p2p-tls = off` behaves like an old node. See
+  [TLS for P2P connections](#tls-for-p2p-connections).
+- **Host network in Docker.** `compose.yml` and the `docker run` examples use the host network
+  (`network_mode: host`, `--network host`), so the RPC has to be bound to localhost with `GRAPHENED_RPC_ENDPOINT`.
+  A container started the old way (bridge network, published ports) keeps working over IPv4. See
+  [README-docker.md](README-docker.md#networking).
+
 ## Getting the node
 
 ### Docker
@@ -28,10 +44,10 @@ network; the new P2P messages are ones old nodes skip.
 ```
 docker run -d --name graphene --stop-timeout 300 --network host \
     -e GRAPHENED_RPC_ENDPOINT=127.0.0.1:8090 -v graphene-data:/var/lib/graphene \
-    carbonwitness/graphene-core:1.2.2
+    grapheneblockchain/graphene-core:1.2.2
 ```
 
-or the same image from `ghcr.io/carbon-witness/graphene-core:1.2.2`. In the host network ports are not published, so
+or the same image from `ghcr.io/graphene-blockchain/graphene-core:1.2.2`. In the host network ports are not published, so
 the RPC must be bound to localhost with `GRAPHENED_RPC_ENDPOINT`; the entry point warns when it is not. A node that keeps
 the bridge network works over IPv4 only. Other setups, Docker Desktop included, are described in
 [README-docker.md](README-docker.md#networking).
@@ -288,67 +304,89 @@ the host network, the bridge network with and without IPv6, and Docker Desktop.
 
 | Repository | Branch | Commit |
 |---|---|---|
-| [carbon-witness/graphene-core](https://github.com/carbon-witness/graphene-core/tree/graphene) | `graphene` | `graphene-1.2.2` |
-| [carbon-witness/graphene-fc](https://github.com/carbon-witness/graphene-fc/tree/release/1.2.2) | `release/1.2.2` | `5e1db8a` |
-| [carbon-witness/websocketpp](https://github.com/carbon-witness/websocketpp/tree/graphene) | `graphene` | `571a7b0` |
-| [carbon-witness/editline](https://github.com/carbon-witness/editline/tree/graphene) | `graphene` | `224e256` |
-| [carbon-witness/secp256k1-zkp](https://github.com/carbon-witness/secp256k1-zkp/tree/graphene) | `graphene` | `bd06794` |
+| [graphene-blockchain/graphene-core](https://github.com/graphene-blockchain/graphene-core/tree/graphene) | `graphene` | `graphene-1.2.2` |
+| [graphene-blockchain/graphene-fc](https://github.com/graphene-blockchain/graphene-fc/tree/graphene) | `graphene` | `16d3422` |
+| [graphene-blockchain/websocketpp](https://github.com/graphene-blockchain/websocketpp/tree/fc) | `fc` | `571a7b0` |
+| [graphene-blockchain/editline](https://github.com/graphene-blockchain/editline/tree/graphene) | `graphene` | `224e256` |
+| [graphene-blockchain/secp256k1-zkp](https://github.com/graphene-blockchain/secp256k1-zkp/tree/graphene) | `graphene` | `bd06794` |
+
+websocketpp, editline and secp256k1-zkp are unchanged since 1.2.0.
 
 ## Commits
 
-Since 1.2.1 (the `graphene` branch), in order; the commit that last updated this list is not in it.
+The tag `graphene-1.2.2` is on the merge commit of the documentation PR; the lists below are the commits of each PR.
+The commit that last updated these lists is not in them.
 
-**graphene-core**
-- [`881b8eae`](https://github.com/carbon-witness/graphene-core/commit/881b8eaee37503fb51b2bb565de6a2ad0812e7ce) docs: what graphene-node-gui.lock holds, in the Windows GUI guide
-- [`250c29b1`](https://github.com/carbon-witness/graphene-core/commit/250c29b10a7693d671874377d4b7441e0b73b949) docs: what graphene-node-gui-api.json holds, in the Windows GUI guide
-- [`12a79fd0`](https://github.com/carbon-witness/graphene-core/commit/12a79fd09fcaad82e0ba9b846b29ab8987209eaa) docs: what the Run registry entry is, in the Windows GUI guide
-- [`4192e92c`](https://github.com/carbon-witness/graphene-core/commit/4192e92c6636c9983df81b1150dbf516d0f589aa) docs: the Building section of the Windows GUI guide in more detail
-- [`f4469842`](https://github.com/carbon-witness/graphene-core/commit/f4469842502f5e005313c5011bf63c41ac43dfb1) net: retry an outbound connection from an OS-selected port
-- [`b4f7f34b`](https://github.com/carbon-witness/graphene-core/commit/b4f7f34bbde5af88d45b3a85f5789bc63e1bade0) net: reset a peer's failed attempts on success and cap the retry delay
-- [`2a551b19`](https://github.com/carbon-witness/graphene-core/commit/2a551b19cbaab9fbc97282e2f5cbdafffac52f7f) witness: participation percent in the minority fork message
-- [`d07286e3`](https://github.com/carbon-witness/graphene-core/commit/d07286e3509dd9d09893e29e68938d4d25057946) ci: build and run app_test and cli_test
-- [`699d0000`](https://github.com/carbon-witness/graphene-core/commit/699d0000721fe437defcc9c877de1ec8dc63efe3) tests: keep the options of the reconnect test's nodes alive
-- [`aa8271d8`](https://github.com/carbon-witness/graphene-core/commit/aa8271d8cc164b9f603812919af4df756d19d68e) tests: reconnect test with an earlier connection that is not closed
-- [`c03b3829`](https://github.com/carbon-witness/graphene-core/commit/c03b3829a019777da0658988090634ad41773281) net: the outbound connect retry comment names the actual cause
-- [`a1542d1b`](https://github.com/carbon-witness/graphene-core/commit/a1542d1b720fd77b51c352da29d9a3b6d6151415) net: TLS for P2P connections on the same port
-- [`9e2f20c7`](https://github.com/carbon-witness/graphene-core/commit/9e2f20c7d36f6b9f5f0fb04d5f02f1140559999d) tests: P2P TLS between new and old nodes, seed node addresses
-- [`4e0767da`](https://github.com/carbon-witness/graphene-core/commit/4e0767da7a02f32a90ed37a82d09dcfd2c75febf) docker: run the node in the host network by default
-- [`1adc8b53`](https://github.com/carbon-witness/graphene-core/commit/1adc8b53345567270c4ce8fea1f90edac3e633c3) fc: addresses, sockets and resolving for IPv6
-- [`8d4f8191`](https://github.com/carbon-witness/graphene-core/commit/8d4f81914814c81c2956ccd8f115b340bedcdc1a) net: carry addresses as any_endpoint, IPv4 behaviour unchanged
-- [`65a414c3`](https://github.com/carbon-witness/graphene-core/commit/65a414c3041d44b273dace0e21459ee1ba2f29c4) p2p: seed nodes and peer records for IPv6 in the 1.2.2 changes
-- [`62573f02`](https://github.com/carbon-witness/graphene-core/commit/62573f02dd17d77b38886ea20295a4769c83c647) p2p: listen on IPv6, tell peers the endpoints to connect to
-- [`13fac1b3`](https://github.com/carbon-witness/graphene-core/commit/13fac1b36522163e6e5b83bd3ff5b108460eb883) p2p: prefer IPv6 for a node with both, stop trying IPv6 when it does not work
-- [`948212eb`](https://github.com/carbon-witness/graphene-core/commit/948212ebfc2fbf0efbf34af3e1cce24f24b1e9a1) p2p: address_v2 and check_firewall_v2 for IPv6 endpoints
-- [`5ca52619`](https://github.com/carbon-witness/graphene-core/commit/5ca52619cb0e9cb1b44242f4acb9362d54f466fd) p2p: options for listening and advertising, IPv6 in network info
-- [`909be34b`](https://github.com/carbon-witness/graphene-core/commit/909be34bfd2051e8ad39d16079bd03c63d822468) p2p: IPv6 peers on a local network or the loopback without a global address
-- [`01177e73`](https://github.com/carbon-witness/graphene-core/commit/01177e7359d394f64f430964362ffac58505119f) p2p: cancel the accept loops before closing their servers
-- [`676be98c`](https://github.com/carbon-witness/graphene-core/commit/676be98c5e6b5fd8cf246590799135e379e9707d) ci: push the image of a release branch to ghcr.io for test nodes
-- [`6227dd25`](https://github.com/carbon-witness/graphene-core/commit/6227dd25c60c04258bb184ada070494ee147c0fc) p2p: the IPv4 firewall check only over an IPv4 connection
-- [`15a43331`](https://github.com/carbon-witness/graphene-core/commit/15a433318212be91977f220a7b2a64aadecced3e) p2p: no 0.0.0.0:0 for old nodes in address_message
-- [`6e82b10b`](https://github.com/carbon-witness/graphene-core/commit/6e82b10ba26e0559943410fb9c31b2d309e16ae6) p2p: no loopback endpoints in the addresses for a peer elsewhere
-- [`3c091a08`](https://github.com/carbon-witness/graphene-core/commit/3c091a08b63fb673a6ad559f289ea8e73d3db4be) p2p: an inbound IPv6 connection from the internet shows our endpoint can be reached
-- [`1bbfd7bc`](https://github.com/carbon-witness/graphene-core/commit/1bbfd7bceb864935cb259b5f941091d7e03f0286) Version 1.2.2
-- [`cf374600`](https://github.com/carbon-witness/graphene-core/commit/cf37460062cbd9105c2166e5bf38107ad765f796) docs: release notes for 1.2.2 (draft)
-- [`1f06e1af`](https://github.com/carbon-witness/graphene-core/commit/1f06e1afffbbeecaadccba12e254b8fe661a09c7) docs: README for 1.2.2, with a section on the P2P network
-- [`d788f97c`](https://github.com/carbon-witness/graphene-core/commit/d788f97c6f1966ee12383b6f4d0f5c3a90d587e7) docs: the release notes list the README commit
-- [`759c9859`](https://github.com/carbon-witness/graphene-core/commit/759c98593ef8e8f18696ec753e9a799b33e5837e) p2p: 5 seconds for a peer to answer the request for sync item ids
-- [`cea8e242`](https://github.com/carbon-witness/graphene-core/commit/cea8e242a03ad9c3d936c8d6b72d1458eddeeb82) p2p: no retry of a connect the node aborted itself
-- [`daf8db5c`](https://github.com/carbon-witness/graphene-core/commit/daf8db5c3923e54ff20db57b4e968e8666572260) p2p: a Windows node tells its peers platform win32, not other
-- [`67530429`](https://github.com/carbon-witness/graphene-core/commit/67530429bf90f0e23a65bc4f32b6e466b08f66b7) gui 1.0.1: Transport column, status bar, versions in the window title
-- [`cea4d7f1`](https://github.com/carbon-witness/graphene-core/commit/cea4d7f12bbfe2340a0af37ef3551ddea14c30de) gui: the status bar starts with the app's version, without the P2P port
-- [`fe8bd036`](https://github.com/carbon-witness/graphene-core/commit/fe8bd036156f266d105bc63bbc145dcdfb810f96) fc: a stable IPv6 address instead of a temporary one on Windows too; gui: zoom, IPv6 seeds
-- [`6e5aec53`](https://github.com/carbon-witness/graphene-core/commit/6e5aec531dcfc4e6b1aa67b2d89e93e6c6082255) gui: Add seed takes tls://host:port and ?sni=name, as the node does
-- [`1acd1dbc`](https://github.com/carbon-witness/graphene-core/commit/1acd1dbc0040b0772d89cdee67d4b866880c6dcd) gui: the Add seed error under the field, no versions under Settings, zoom as [-] 100% [+]
-- [`42e16670`](https://github.com/carbon-witness/graphene-core/commit/42e166708849ba2886362662bd22a1fea505ee30) p2p: no NAT64 addresses where IPv4 works
-- [`feea0c0a`](https://github.com/carbon-witness/graphene-core/commit/feea0c0a245573b374f060ffec09eddfa394ca6c) p2p: a second address of a connected node is not retried every 30 seconds
-- [`15b643cb`](https://github.com/carbon-witness/graphene-core/commit/15b643cb6b1e7a1f04720ef804c00080985bb390) docs: a restart right after a network failure can wait for the P2P port, in the known limitations
-- [`2d9c2485`](https://github.com/carbon-witness/graphene-core/commit/2d9c2485aedbfb830bac62ed09fe5e44752bf49a) docs: the release notes list the commits of November 27-28 and fc 5e1db8a
-- [`87e80977`](https://github.com/carbon-witness/graphene-core/commit/87e80977c396ed4be81f325b6481faab8a4ae6a4) docs: diagrams of how a connection picks IPv6 or IPv4 and TLS or plain, in the 1.2.2 notes
-- [`82891567`](https://github.com/carbon-witness/graphene-core/commit/8289156731cc20296d7846abece66e2fc45c8445) docs: the release notes list the commits since the last list update
-- [`058e51fc`](https://github.com/carbon-witness/graphene-core/commit/058e51fcf667ac4bc46b667692f70759214f42cf) build: a build tag in the build string, carbon for builds of carbon-witness/graphene-core
+**graphene-fc** ([#5](https://github.com/graphene-blockchain/graphene-fc/pull/5))
+- [`cd0e88e`](https://github.com/graphene-blockchain/graphene-fc/commit/cd0e88e) ip: addresses and endpoints of either family, IPv4 or IPv6
+- [`87ea523`](https://github.com/graphene-blockchain/graphene-fc/commit/87ea523) tcp: sockets, listening and resolving for IPv6
+- [`b850c42`](https://github.com/graphene-blockchain/graphene-fc/commit/b850c42) network: the local address the system would use towards a host
+- [`96791c6`](https://github.com/graphene-blockchain/graphene-fc/commit/96791c6) network: a stable IPv6 address instead of a temporary one on Windows too
 
-**graphene-fc**
-- [`57dc6c6`](https://github.com/carbon-witness/graphene-fc/commit/57dc6c638bef576040cb9a90cff1093677415b7c) ip: addresses and endpoints of either family, IPv4 or IPv6
-- [`0d1c824`](https://github.com/carbon-witness/graphene-fc/commit/0d1c82439253bfdec5965218ca116e66383ce1e1) tcp: sockets, listening and resolving for IPv6
-- [`475b778`](https://github.com/carbon-witness/graphene-fc/commit/475b7781840e7347e5ebb88059bf748488fcf07e) network: the local address the system would use towards a host
-- [`5e1db8a`](https://github.com/carbon-witness/graphene-fc/commit/5e1db8aa5706d3e996ba086d61068908f534d207) network: a stable IPv6 address instead of a temporary one on Windows too
+**graphene-core: P2P and node** ([#14](https://github.com/graphene-blockchain/graphene-core/pull/14))
+- [`9562fc3b`](https://github.com/graphene-blockchain/graphene-core/commit/9562fc3b) net: retry an outbound connection from an OS-selected port
+- [`50616511`](https://github.com/graphene-blockchain/graphene-core/commit/50616511) net: reset a peer's failed attempts on success and cap the retry delay
+- [`3363cbee`](https://github.com/graphene-blockchain/graphene-core/commit/3363cbee) witness: participation percent in the minority fork message
+- [`6501c51e`](https://github.com/graphene-blockchain/graphene-core/commit/6501c51e) tests: keep the options of the reconnect test's nodes alive
+- [`20bfef0c`](https://github.com/graphene-blockchain/graphene-core/commit/20bfef0c) tests: reconnect test with an earlier connection that is not closed
+- [`9383d14e`](https://github.com/graphene-blockchain/graphene-core/commit/9383d14e) net: the outbound connect retry comment names the actual cause
+- [`f81238b5`](https://github.com/graphene-blockchain/graphene-core/commit/f81238b5) net: TLS for P2P connections on the same port
+- [`5851aa38`](https://github.com/graphene-blockchain/graphene-core/commit/5851aa38) tests: P2P TLS between new and old nodes, seed node addresses
+- [`8a698c1f`](https://github.com/graphene-blockchain/graphene-core/commit/8a698c1f) fc: addresses, sockets and resolving for IPv6
+- [`41c1aa02`](https://github.com/graphene-blockchain/graphene-core/commit/41c1aa02) net: carry addresses as any_endpoint, IPv4 behaviour unchanged
+- [`934dcf86`](https://github.com/graphene-blockchain/graphene-core/commit/934dcf86) p2p: seed nodes and peer records for IPv6 in the 1.2.2 changes
+- [`d61b5d64`](https://github.com/graphene-blockchain/graphene-core/commit/d61b5d64) p2p: listen on IPv6, tell peers the endpoints to connect to
+- [`71269824`](https://github.com/graphene-blockchain/graphene-core/commit/71269824) p2p: prefer IPv6 for a node with both, stop trying IPv6 when it does not work
+- [`3aa90b59`](https://github.com/graphene-blockchain/graphene-core/commit/3aa90b59) p2p: address_v2 and check_firewall_v2 for IPv6 endpoints
+- [`9227ac2a`](https://github.com/graphene-blockchain/graphene-core/commit/9227ac2a) p2p: options for listening and advertising, IPv6 in network info
+- [`60bfc635`](https://github.com/graphene-blockchain/graphene-core/commit/60bfc635) p2p: IPv6 peers on a local network or the loopback without a global address
+- [`dfe5d4bc`](https://github.com/graphene-blockchain/graphene-core/commit/dfe5d4bc) p2p: cancel the accept loops before closing their servers
+- [`9966d5ce`](https://github.com/graphene-blockchain/graphene-core/commit/9966d5ce) p2p: the IPv4 firewall check only over an IPv4 connection
+- [`386ba475`](https://github.com/graphene-blockchain/graphene-core/commit/386ba475) p2p: no 0.0.0.0:0 for old nodes in address_message
+- [`9e93e1d5`](https://github.com/graphene-blockchain/graphene-core/commit/9e93e1d5) p2p: no loopback endpoints in the addresses for a peer elsewhere
+- [`c6c7b155`](https://github.com/graphene-blockchain/graphene-core/commit/c6c7b155) p2p: an inbound IPv6 connection from the internet shows our endpoint can be reached
+- [`8d6a3af4`](https://github.com/graphene-blockchain/graphene-core/commit/8d6a3af4) Version 1.2.2
+- [`76eeeeb2`](https://github.com/graphene-blockchain/graphene-core/commit/76eeeeb2) p2p: 5 seconds for a peer to answer the request for sync item ids
+- [`e56e6755`](https://github.com/graphene-blockchain/graphene-core/commit/e56e6755) p2p: no retry of a connect the node aborted itself
+- [`6d751ebd`](https://github.com/graphene-blockchain/graphene-core/commit/6d751ebd) p2p: a Windows node tells its peers platform win32, not other
+- [`9d2c0d00`](https://github.com/graphene-blockchain/graphene-core/commit/9d2c0d00) fc: a stable IPv6 address instead of a temporary one on Windows too; gui: zoom, IPv6 seeds
+- [`73d289fc`](https://github.com/graphene-blockchain/graphene-core/commit/73d289fc) p2p: no NAT64 addresses where IPv4 works
+- [`7e040836`](https://github.com/graphene-blockchain/graphene-core/commit/7e040836) p2p: a second address of a connected node is not retried every 30 seconds
+- [`7a8d8c22`](https://github.com/graphene-blockchain/graphene-core/commit/7a8d8c22) build: a build tag in the build string, carbon for builds of carbon-witness/graphene-core
+
+**graphene-core: Docker, Windows build, app and CI** ([#15](https://github.com/graphene-blockchain/graphene-core/pull/15))
+- [`aa82154b`](https://github.com/graphene-blockchain/graphene-core/commit/aa82154b) ci: build and run app_test and cli_test
+- [`5d416b60`](https://github.com/graphene-blockchain/graphene-core/commit/5d416b60) tests: reconnect test with an earlier connection that is not closed
+- [`58f2d0aa`](https://github.com/graphene-blockchain/graphene-core/commit/58f2d0aa) docker: run the node in the host network by default
+- [`3482070d`](https://github.com/graphene-blockchain/graphene-core/commit/3482070d) fc: addresses, sockets and resolving for IPv6
+- [`12ad7e8b`](https://github.com/graphene-blockchain/graphene-core/commit/12ad7e8b) ci: push the image of a release branch to ghcr.io for test nodes
+- [`abffebdf`](https://github.com/graphene-blockchain/graphene-core/commit/abffebdf) gui 1.0.1: Transport column, status bar, versions in the window title
+- [`ea5c97be`](https://github.com/graphene-blockchain/graphene-core/commit/ea5c97be) gui: the status bar starts with the app's version, without the P2P port
+- [`43f5ba99`](https://github.com/graphene-blockchain/graphene-core/commit/43f5ba99) fc: a stable IPv6 address instead of a temporary one on Windows too; gui: zoom, IPv6 seeds
+- [`776214ff`](https://github.com/graphene-blockchain/graphene-core/commit/776214ff) gui: Add seed takes tls://host:port and ?sni=name, as the node does
+- [`af7de385`](https://github.com/graphene-blockchain/graphene-core/commit/af7de385) gui: the Add seed error under the field, no versions under Settings, zoom as [-] 100% [+]
+- [`0189c9af`](https://github.com/graphene-blockchain/graphene-core/commit/0189c9af) p2p: no NAT64 addresses where IPv4 works
+- [`2c816bcd`](https://github.com/graphene-blockchain/graphene-core/commit/2c816bcd) build: a build tag in the build string, carbon for builds of carbon-witness/graphene-core
+
+**graphene-core: documentation** ([#16](https://github.com/graphene-blockchain/graphene-core/pull/16))
+- [`7ebad4d8`](https://github.com/graphene-blockchain/graphene-core/commit/7ebad4d8) docker: run the node in the host network by default
+- [`16fe3673`](https://github.com/graphene-blockchain/graphene-core/commit/16fe3673) p2p: listen on IPv6, tell peers the endpoints to connect to
+- [`c297f4c3`](https://github.com/graphene-blockchain/graphene-core/commit/c297f4c3) docs: release notes for 1.2.2 (draft)
+- [`a0fb2f27`](https://github.com/graphene-blockchain/graphene-core/commit/a0fb2f27) docs: README for 1.2.2, with a section on the P2P network
+- [`4c69d6ce`](https://github.com/graphene-blockchain/graphene-core/commit/4c69d6ce) docs: the release notes list the README commit
+- [`3de0c633`](https://github.com/graphene-blockchain/graphene-core/commit/3de0c633) p2p: 5 seconds for a peer to answer the request for sync item ids
+- [`b86c9f02`](https://github.com/graphene-blockchain/graphene-core/commit/b86c9f02) p2p: no retry of a connect the node aborted itself
+- [`9a3b1df1`](https://github.com/graphene-blockchain/graphene-core/commit/9a3b1df1) gui 1.0.1: Transport column, status bar, versions in the window title
+- [`5a937bdb`](https://github.com/graphene-blockchain/graphene-core/commit/5a937bdb) gui: the status bar starts with the app's version, without the P2P port
+- [`6c976a2b`](https://github.com/graphene-blockchain/graphene-core/commit/6c976a2b) fc: a stable IPv6 address instead of a temporary one on Windows too; gui: zoom, IPv6 seeds
+- [`c81d0131`](https://github.com/graphene-blockchain/graphene-core/commit/c81d0131) gui: Add seed takes tls://host:port and ?sni=name, as the node does
+- [`e1ba5c0b`](https://github.com/graphene-blockchain/graphene-core/commit/e1ba5c0b) gui: the Add seed error under the field, no versions under Settings, zoom as [-] 100% [+]
+- [`7e11c414`](https://github.com/graphene-blockchain/graphene-core/commit/7e11c414) p2p: no NAT64 addresses where IPv4 works
+- [`657df4eb`](https://github.com/graphene-blockchain/graphene-core/commit/657df4eb) p2p: a second address of a connected node is not retried every 30 seconds
+- [`d1271ef1`](https://github.com/graphene-blockchain/graphene-core/commit/d1271ef1) docs: a restart right after a network failure can wait for the P2P port, in the known limitations
+- [`434495ef`](https://github.com/graphene-blockchain/graphene-core/commit/434495ef) docs: the release notes list the commits of November 27-28 and fc 5e1db8a
+- [`85128da4`](https://github.com/graphene-blockchain/graphene-core/commit/85128da4) docs: diagrams of how a connection picks IPv6 or IPv4 and TLS or plain, in the 1.2.2 notes
+- [`78b3c6de`](https://github.com/graphene-blockchain/graphene-core/commit/78b3c6de) docs: the release notes list the commits since the last list update
+- [`d4362257`](https://github.com/graphene-blockchain/graphene-core/commit/d4362257) build: a build tag in the build string, carbon for builds of carbon-witness/graphene-core
+- [`f308ee96`](https://github.com/graphene-blockchain/graphene-core/commit/f308ee96) docs: the release notes list the build tag commit
+- [`636d5d57`](https://github.com/graphene-blockchain/graphene-core/commit/636d5d57) docs: the 1.2.2 release notes dated November 29, 2026, on the graphene branch

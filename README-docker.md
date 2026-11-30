@@ -78,7 +78,7 @@ address of its own, and inbound IPv6 connections keep their source address:
     docker network create --ipv6 --subnet 2001:db8:1::/64 graphene-net
     docker run -d --name graphene --stop-timeout 300 --network graphene-net \
         -v graphene-data:/var/lib/graphene -p 1776:1776 -p 127.0.0.1:8090:8090 \
-        ghcr.io/carbon-witness/graphene-core:latest
+        ghcr.io/graphene-blockchain/graphene-core:latest
 
 (in `compose.yml`: a network with `enable_ipv6: true`). The subnet should be a part of the
 public prefix of the host that the provider routes to the host. With a private subnet
