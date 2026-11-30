@@ -53,9 +53,9 @@ namespace graphene { namespace net {
                                                                                 &potential_peer_record::last_seen_time> >,
                                                       hashed_unique<tag<endpoint_index>, 
                                                                     member<potential_peer_record, 
-                                                                           fc::ip::endpoint, 
+                                                                           fc::ip::any_endpoint, 
                                                                            &potential_peer_record::endpoint>, 
-                                                                    std::hash<fc::ip::endpoint> > > > potential_peer_set;
+                                                                    std::hash<fc::ip::any_endpoint> > > > potential_peer_set;
 
     private:
       potential_peer_set     _potential_peer_set;
@@ -66,10 +66,12 @@ namespace graphene { namespace net {
       void open(const fc::path& databaseFilename);
       void close();
       void clear();
-      void erase(const fc::ip::endpoint& endpointToErase);
+      void erase(const fc::ip::any_endpoint& endpointToErase);
+      void load_file(const fc::path& file_name);
+      void save_file(const fc::path& file_name, const std::vector<potential_peer_record>& records);
       void update_entry(const potential_peer_record& updatedRecord);
-      potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
-      fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
+      potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup);
+      fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup);
 
       peer_database::iterator begin() const;
       peer_database::iterator end() const;
@@ -88,29 +90,75 @@ namespace graphene { namespace net {
     peer_database_iterator::peer_database_iterator( const peer_database_iterator& c ) :
       boost::iterator_facade<peer_database_iterator, const potential_peer_record, boost::forward_traversal_tag>(c){}
 
+    namespace
+    {
+      // IPv6 peers go to a file of their own: a node of 1.2.1 or older reading peers.json
+      // fails on the first address it cannot parse and starts with an empty database, so
+      // peers.json keeps IPv4 addresses only and stays readable after a downgrade
+      fc::path ipv6_file_name(const fc::path& peer_database_filename)
+      {
+        return peer_database_filename.parent_path() / "peers_v6.json";
+      }
+    }
+
+    void peer_database_impl::load_file(const fc::path& file_name)
+    {
+      if (!fc::exists(file_name))
+        return;
+      try
+      {
+        // record by record: a record that does not parse is skipped, not the whole file
+        const fc::variants records = fc::json::from_file(file_name).get_array();
+        for (const fc::variant& record : records)
+        {
+          try
+          {
+            potential_peer_record peer = record.as<potential_peer_record>(GRAPHENE_NET_MAX_NESTED_OBJECTS);
+            // not kept any more (see close()); a file of an earlier build may have them
+            if (!peer.endpoint.get_address().is_nat64())
+              _potential_peer_set.insert(peer);
+          }
+          catch (const fc::exception& e)
+          {
+            wlog("skipping a record of the peer database ${file}: ${e}", ("file", file_name)("e", e.to_string()));
+          }
+        }
+      }
+      catch (const fc::exception& e)
+      {
+        elog("error opening peer database file ${peer_database_filename}, starting with a clean database", 
+             ("peer_database_filename", file_name));
+      }
+    }
+
+    void peer_database_impl::save_file(const fc::path& file_name, const std::vector<potential_peer_record>& records)
+    {
+      try
+      {
+        fc::path dir = file_name.parent_path();
+        if (!fc::exists(dir))
+          fc::create_directories(dir);
+        fc::json::save_to_file( records, file_name, GRAPHENE_NET_MAX_NESTED_OBJECTS );
+      }
+      catch (const fc::exception& e)
+      {
+        elog("error saving peer database to file ${peer_database_filename}", 
+             ("peer_database_filename", file_name));
+      }
+    }
+
     void peer_database_impl::open(const fc::path& peer_database_filename)
     {
       _peer_database_filename = peer_database_filename;
       _is_open = true;
-      if (fc::exists(_peer_database_filename))
+      load_file(_peer_database_filename);
+      load_file(ipv6_file_name(_peer_database_filename));
+      if (_potential_peer_set.size() > MAXIMUM_PEERDB_SIZE)
       {
-        try
-        {
-          std::vector<potential_peer_record> peer_records = fc::json::from_file(_peer_database_filename).as<std::vector<potential_peer_record> >( GRAPHENE_NET_MAX_NESTED_OBJECTS );
-          std::copy(peer_records.begin(), peer_records.end(), std::inserter(_potential_peer_set, _potential_peer_set.end()));
-          if (_potential_peer_set.size() > MAXIMUM_PEERDB_SIZE)
-          {
-            // prune database to a reasonable size
-            auto iter = _potential_peer_set.begin();
-            std::advance(iter, MAXIMUM_PEERDB_SIZE);
-            _potential_peer_set.erase(iter, _potential_peer_set.end());
-          }
-        }
-        catch (const fc::exception& e)
-        {
-          elog("error opening peer database file ${peer_database_filename}, starting with a clean database", 
-               ("peer_database_filename", _peer_database_filename));
-        }
+        // prune database to a reasonable size
+        auto iter = _potential_peer_set.begin();
+        std::advance(iter, MAXIMUM_PEERDB_SIZE);
+        _potential_peer_set.erase(iter, _potential_peer_set.end());
       }
     }
 
@@ -124,22 +172,23 @@ namespace graphene { namespace net {
         return;
       _is_open = false;
 
-      std::vector<potential_peer_record> peer_records;
-      peer_records.reserve(_potential_peer_set.size());
-      std::copy(_potential_peer_set.begin(), _potential_peer_set.end(), std::back_inserter(peer_records));
+      std::vector<potential_peer_record> v4_records;
+      std::vector<potential_peer_record> v6_records;
+      v4_records.reserve(_potential_peer_set.size());
+      for (const potential_peer_record& record : _potential_peer_set)
+      {
+        // A NAT64 address (64:ff9b::a.b.c.d, from a DNS64 resolver) is the way to an IPv4 node through the
+        // gateway of the network we are on now; on another network it leads nowhere. The node gets it again
+        // by resolving the seed where it is needed, so it is not kept.
+        if (record.endpoint.get_address().is_nat64())
+          continue;
+        (record.endpoint.is_v6() ? v6_records : v4_records).push_back(record);
+      }
 
-      try
-      {
-        fc::path peer_database_filename_dir = _peer_database_filename.parent_path();
-        if (!fc::exists(peer_database_filename_dir))
-          fc::create_directories(peer_database_filename_dir);
-        fc::json::save_to_file( peer_records, _peer_database_filename, GRAPHENE_NET_MAX_NESTED_OBJECTS );
-      }
-      catch (const fc::exception& e)
-      {
-        elog("error saving peer database to file ${peer_database_filename}", 
-             ("peer_database_filename", _peer_database_filename));
-      }
+      save_file(_peer_database_filename, v4_records);
+      const fc::path v6_file = ipv6_file_name(_peer_database_filename);
+      if (!v6_records.empty() || fc::exists(v6_file))
+        save_file(v6_file, v6_records);
       _potential_peer_set.clear();
     }
 
@@ -148,7 +197,7 @@ namespace graphene { namespace net {
       _potential_peer_set.clear();
     }
 
-    void peer_database_impl::erase(const fc::ip::endpoint& endpointToErase)
+    void peer_database_impl::erase(const fc::ip::any_endpoint& endpointToErase)
     {
       auto iter = _potential_peer_set.get<endpoint_index>().find(endpointToErase);
       if (iter != _potential_peer_set.get<endpoint_index>().end())
@@ -164,7 +213,7 @@ namespace graphene { namespace net {
         _potential_peer_set.get<endpoint_index>().insert(updatedRecord);
     }
 
-    potential_peer_record peer_database_impl::lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup)
+    potential_peer_record peer_database_impl::lookup_or_create_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup)
     {
       auto iter = _potential_peer_set.get<endpoint_index>().find(endpointToLookup);
       if (iter != _potential_peer_set.get<endpoint_index>().end())
@@ -172,7 +221,7 @@ namespace graphene { namespace net {
       return potential_peer_record(endpointToLookup);
     }
 
-    fc::optional<potential_peer_record> peer_database_impl::lookup_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup)
+    fc::optional<potential_peer_record> peer_database_impl::lookup_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup)
     {
       auto iter = _potential_peer_set.get<endpoint_index>().find(endpointToLookup);
       if (iter != _potential_peer_set.get<endpoint_index>().end())
@@ -248,7 +297,7 @@ namespace graphene { namespace net {
     my->clear();
   }
 
-  void peer_database::erase(const fc::ip::endpoint& endpointToErase)
+  void peer_database::erase(const fc::ip::any_endpoint& endpointToErase)
   {
     my->erase(endpointToErase);
   }
@@ -258,12 +307,12 @@ namespace graphene { namespace net {
     my->update_entry(updatedRecord);
   }
 
-  potential_peer_record peer_database::lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup)
+  potential_peer_record peer_database::lookup_or_create_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup)
   {
     return my->lookup_or_create_entry_for_endpoint(endpointToLookup);
   }
 
-  fc::optional<potential_peer_record> peer_database::lookup_entry_for_endpoint(const fc::ip::endpoint& endpoint_to_lookup)
+  fc::optional<potential_peer_record> peer_database::lookup_entry_for_endpoint(const fc::ip::any_endpoint& endpoint_to_lookup)
   {
     return my->lookup_entry_for_endpoint(endpoint_to_lookup);
   }
@@ -289,9 +338,12 @@ FC_REFLECT_ENUM( graphene::net::potential_peer_last_connection_disposition,
                  (never_attempted_to_connect)
                  (last_connection_failed)(last_connection_rejected)
                  (last_connection_handshaking_failed)(last_connection_succeeded) )
+FC_REFLECT_ENUM( graphene::net::potential_peer_transport,
+                 (transport_unknown)(transport_plain)(transport_tls) )
 FC_REFLECT_DERIVED_NO_TYPENAME( graphene::net::potential_peer_record, BOOST_PP_SEQ_NIL,
                                 (endpoint)(last_seen_time)(last_connection_disposition)
                                 (last_connection_attempt_time)(number_of_successful_connection_attempts)
-                                (number_of_failed_connection_attempts)(last_error) )
+                                (number_of_failed_connection_attempts)(last_error)
+                                (transport)(tls_server_name)(alternate_endpoints)(alternate_endpoints_confirmed) )
 
 GRAPHENE_IMPLEMENT_EXTERNAL_SERIALIZATION( graphene::net::potential_peer_record)

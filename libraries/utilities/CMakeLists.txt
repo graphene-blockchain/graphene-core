@@ -4,11 +4,21 @@ get_git_head_revision(GIT_REFSPEC GRAPHENE_GIT_REVISION_SHA)
 get_git_unix_timestamp(GRAPHENE_GIT_REVISION_UNIX_TIMESTAMP)
 # The build string is the release version plus the abbreviated commit hash, e.g.
 # 1.2.0-19944518. Without git (a source archive) it is the bare version.
+# GRAPHENE_BUILD_TAG names who built it, between the two: 1.2.2-carbon-19944518. The CI of a
+# repository sets it for its own builds; a build without it has none.
+set(GRAPHENE_BUILD_TAG "" CACHE STRING "Who built the node, in the build string (letters and digits)")
+if(NOT GRAPHENE_BUILD_TAG MATCHES "^[a-z0-9]*$")
+    message(FATAL_ERROR "GRAPHENE_BUILD_TAG must be lowercase letters and digits: ${GRAPHENE_BUILD_TAG}")
+endif()
+set(GRAPHENE_VERSION_AND_TAG "${GRAPHENE_VERSION}")
+if(GRAPHENE_BUILD_TAG)
+    set(GRAPHENE_VERSION_AND_TAG "${GRAPHENE_VERSION}-${GRAPHENE_BUILD_TAG}")
+endif()
 if(GRAPHENE_GIT_REVISION_SHA MATCHES "^[0-9a-f]+$")
     string(SUBSTRING "${GRAPHENE_GIT_REVISION_SHA}" 0 8 GRAPHENE_GIT_REVISION_SHORT_SHA)
-    set(GRAPHENE_GIT_REVISION_DESCRIPTION "${GRAPHENE_VERSION}-${GRAPHENE_GIT_REVISION_SHORT_SHA}")
+    set(GRAPHENE_GIT_REVISION_DESCRIPTION "${GRAPHENE_VERSION_AND_TAG}-${GRAPHENE_GIT_REVISION_SHORT_SHA}")
 else()
-    set(GRAPHENE_GIT_REVISION_DESCRIPTION "${GRAPHENE_VERSION}")
+    set(GRAPHENE_GIT_REVISION_DESCRIPTION "${GRAPHENE_VERSION_AND_TAG}")
 endif()
 # Also for the Windows version resource of witness_node (programs/witness_node)
 set(GRAPHENE_GIT_REVISION_DESCRIPTION "${GRAPHENE_GIT_REVISION_DESCRIPTION}" CACHE INTERNAL "Build string")

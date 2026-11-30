@@ -38,6 +38,30 @@
  */
 #define MAX_MESSAGE_SIZE                                     1024*1024*2
 #define GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME      30 // seconds
+/**
+ * The delay before retrying a peer is (failed attempts + 1) * the retry time, but the multiplier is
+ * capped at this value: with the default 30 s retry time a peer is retried at least every 5.5 minutes.
+ */
+#define GRAPHENE_NET_MAX_PEER_CONNECTION_RETRY_MULTIPLIER    11
+
+/// at most this many endpoints of a peer are taken from "listen_endpoints" in its hello
+#define GRAPHENE_NET_MAX_LISTEN_ENDPOINTS                    8
+
+/**
+ * IPv6. A peer with IPv4 and IPv6 addresses is connected over IPv6 first; its IPv4 address is
+ * tried too if the IPv6 connection is not up after GRAPHENE_NET_IPV6_FALLBACK_DELAY_MS (the
+ * connect loop runs every 10 s, so in practice at its next pass).
+ * Our own IPv6 is taken as unusable while the system has no global IPv6 address (checked every
+ * GRAPHENE_NET_IPV6_ADDRESS_CHECK_SECONDS), and for GRAPHENE_NET_IPV6_RETRY_SECONDS after
+ * connections to GRAPHENE_NET_IPV6_FAILURES_TO_DISABLE different peers failed over IPv6 in a row
+ * while IPv4 worked; IPv6 peers are not tried while it is unusable.
+ */
+#define GRAPHENE_NET_IPV6_FALLBACK_DELAY_MS                  3000
+#define GRAPHENE_NET_IPV6_ADDRESS_CHECK_SECONDS              60
+#define GRAPHENE_NET_IPV6_FAILURES_TO_DISABLE                3
+#define GRAPHENE_NET_IPV6_RETRY_SECONDS                      600
+/// our IPv6 endpoint found unreachable by check_firewall_v2 is not advertised; checked again after this
+#define GRAPHENE_NET_IPV6_FIREWALL_RECHECK_SECONDS           1800
 
 /**
  * AFter trying all peers, how long to wait before we check to
@@ -46,6 +70,15 @@
 #define GRAPHENE_PEER_DATABASE_RETRY_DELAY                   15 // seconds
 
 #define GRAPHENE_NET_PEER_HANDSHAKE_INACTIVITY_TIMEOUT       5
+
+/**
+ * How long to wait for a peer to answer fetch_blockchain_item_ids before
+ * disconnecting it. Block and transaction requests keep the 1-second timeout,
+ * but during sync the answer queues behind the blocks already in flight, so on
+ * a distant peer (RTT ~250 ms) one second is not enough and the only good peer
+ * is dropped and reconnected every 10-30 seconds.
+ */
+#define GRAPHENE_NET_SYNC_ITEM_IDS_TIMEOUT                   5 // seconds
 
 #define GRAPHENE_NET_PEER_DISCONNECT_TIMEOUT                 20
 

@@ -46,12 +46,15 @@ namespace graphene { namespace net
     struct firewall_check_state_data
     {
       node_id_t        expected_node_id;
-      fc::ip::endpoint endpoint_to_test;
+      fc::ip::any_endpoint endpoint_to_test;
 
       // if we're coordinating a firewall check for another node, these are the helper
       // nodes we've already had do the test (if this structure is still relevant, that
       // that means they have all had indeterminate results
       std::set<node_id_t> nodes_already_tested;
+
+      /// checked with check_firewall_v2_message (either family) rather than check_firewall_message
+      bool v2 = false;
 
       // If we're a just a helper node, this is the node we report back to
       // when we have a result
@@ -105,8 +108,9 @@ namespace graphene { namespace net
       };
     private:
       peer_connection_delegate*      _node;
-      fc::optional<fc::ip::endpoint> _remote_endpoint;
+      fc::optional<fc::ip::any_endpoint> _remote_endpoint;
       message_oriented_connection    _message_connection;
+      std::shared_ptr<const tls_context> _tls_context;
 
       /* a base class for messages on the queue, to hide the fact that some
        * messages are complete messages and some are only hashes of messages.
@@ -209,9 +213,15 @@ namespace graphene { namespace net
       // for inbound connections, these fields record what the peer sent us in
       // its hello message.  For outbound, they record what we sent the peer
       // in our hello message
-      fc::ip::address inbound_address;
+      fc::ip::any_address inbound_address;
       uint16_t inbound_port = 0;
       uint16_t outbound_port = 0;
+      /// the endpoints the peer accepts connections on, IPv4 and IPv6, from "listen_endpoints"
+      /// in the user data of its hello (new nodes only)
+      std::vector<fc::ip::any_endpoint> listen_endpoints;
+      /// "p2p_ipv6" in the user data of its hello: the peer handles address_v2_message and
+      /// check_firewall_v2_message
+      bool supports_p2p_ipv6 = false;
       /// @}
 
       typedef std::unordered_map<item_id, fc::time_point> item_to_time_map_type;
@@ -271,13 +281,25 @@ namespace graphene { namespace net
       bool _currently_handling_message = false; // true while we're in the middle of handling a message from the remote system
       peer_connection(peer_connection_delegate* delegate);
       void destroy();
+      bool tcp_connection_established();
     public:
       static peer_connection_ptr make_shared(peer_connection_delegate* delegate); // use this instead of the constructor
       virtual ~peer_connection();
 
       fc::tcp_socket& get_socket();
+
+      /// TLS settings for the following accept_connection() or connect_to(), see stcp_socket::set_tls()
+      void set_tls( std::shared_ptr<const tls_context> context, bool outbound_tls,
+                    const std::string& server_name = std::string() );
+      /// Whether the connection runs over TLS
+      bool is_tls();
+      /// The negotiated TLS version, empty for a plain connection
+      std::string tls_version();
+      /// connect_to() tried TLS, the peer turned out to be an old node, and the connection is plain
+      bool tls_fell_back_to_plain = false;
+
       void accept_connection();
-      void connect_to(const fc::ip::endpoint& remote_endpoint, fc::optional<fc::ip::endpoint> local_endpoint = fc::optional<fc::ip::endpoint>());
+      void connect_to(const fc::ip::any_endpoint& remote_endpoint, fc::optional<fc::ip::any_endpoint> local_endpoint = fc::optional<fc::ip::any_endpoint>());
 
       void on_message(message_oriented_connection* originating_connection, const message& received_message) override;
       void on_connection_closed(message_oriented_connection* originating_connection) override;
@@ -294,9 +316,9 @@ namespace graphene { namespace net
       fc::time_point get_last_message_sent_time() const;
       fc::time_point get_last_message_received_time() const;
 
-      fc::optional<fc::ip::endpoint> get_remote_endpoint();
-      fc::ip::endpoint get_local_endpoint();
-      void set_remote_endpoint(fc::optional<fc::ip::endpoint> new_remote_endpoint);
+      fc::optional<fc::ip::any_endpoint> get_remote_endpoint();
+      fc::ip::any_endpoint get_local_endpoint();
+      void set_remote_endpoint(fc::optional<fc::ip::any_endpoint> new_remote_endpoint);
 
       bool busy() const;
       bool idle() const;
@@ -308,11 +330,11 @@ namespace graphene { namespace net
       bool is_inventory_advertised_to_us_list_full_for_transactions() const;
       bool is_inventory_advertised_to_us_list_full() const;
       bool performing_firewall_check() const;
-      fc::optional<fc::ip::endpoint> get_endpoint_for_connecting() const;
+      fc::optional<fc::ip::any_endpoint> get_endpoint_for_connecting() const;
     private:
       void send_queued_messages_task();
       void accept_connection_task();
-      void connect_to_task(const fc::ip::endpoint& remote_endpoint);
+      void connect_to_task(const fc::ip::any_endpoint& remote_endpoint);
     };
     typedef std::shared_ptr<peer_connection> peer_connection_ptr;
 

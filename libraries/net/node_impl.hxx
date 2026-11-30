@@ -180,13 +180,31 @@ class node_impl : public peer_connection_delegate
       /// stores the endpoint we're listening on.  This will be the same as
       // _node_configuration.listen_endpoint, unless that endpoint was already
       // in use.
-      fc::ip::endpoint     _actual_listening_endpoint;
+      fc::ip::any_endpoint     _actual_listening_endpoint;
 
       /// we determine whether we're firewalled by asking other nodes.  Store the result here:
       firewalled_state     _is_firewalled;
       /// if we're behind NAT, our listening endpoint address will appear different to the rest of the world.  store it here.
-      fc::optional<fc::ip::endpoint> _publicly_visible_listening_endpoint;
+      fc::optional<fc::ip::any_endpoint> _publicly_visible_listening_endpoint;
+      /// the endpoints we tell peers to connect to ("listen_endpoints" in the hello), and when
+      /// they were found
+      std::vector<fc::ip::any_endpoint> _advertised_listen_endpoints;
+      fc::time_point _advertised_listen_endpoints_time;
+      /// false: IPv6 addresses are not advertised (--p2p-advertise-v6=false); outbound IPv6 still works
+      bool _advertise_ipv6 = true;
+
+      /// @name Whether our IPv6 works, see GRAPHENE_NET_IPV6_* in config.hpp
+      /// @{
+      bool _ipv6_address = false;              ///< the system has a global IPv6 address
+      fc::time_point _ipv6_address_checked;
+      fc::time_point _ipv6_disabled_until;     ///< after failures to several peers
+      std::set<fc::ip::any_endpoint> _ipv6_failed_endpoints; ///< failed in a row, since the last success
+      fc::time_point _last_ipv4_success;
+      /// @}
       fc::time_point       _last_firewall_check_message_sent;
+      /// whether our IPv6 endpoint can be reached, from check_firewall_v2 (the fields above are IPv4)
+      firewalled_state     _is_firewalled_v6 = firewalled_state::unknown;
+      fc::time_point       _firewall_check_v6_time; ///< of the last request, or of the last result
 
       /// used by the task that manages connecting to peers
       // @{
@@ -269,6 +287,13 @@ class node_impl : public peer_connection_delegate
 
       fc::tcp_server       _tcp_server;
       fc::future<void>     _accept_loop_complete;
+      /// listeners besides _tcp_server (add_listen_endpoint), with their accept loops
+      std::vector<fc::ip::any_endpoint>             _extra_listen_endpoints;
+      std::vector<std::shared_ptr<fc::tcp_server>>  _extra_tcp_servers;
+      std::vector<fc::ip::any_endpoint>             _extra_actual_listening_endpoints;
+      std::vector<fc::future<void>>                 _extra_accept_loops;
+      /// set_advertised_endpoints(): advertised as given instead of found automatically
+      std::vector<fc::ip::any_endpoint>             _configured_advertised_endpoints;
 
       /** Stores all connections which have not yet finished key exchange or are still sending initial handshaking messages
        * back and forth (not yet ready to initiate syncing) */
@@ -289,6 +314,9 @@ class node_impl : public peer_connection_delegate
       blockchain_tied_message_cache _message_cache; /// cache message we have received and might be required to provide to other peers via inventory requests
 
       fc::rate_limiting_group _rate_limiter;
+
+      /// TLS for P2P connections, null when TLS is off
+      std::shared_ptr<const tls_context> _tls_context;
 
       uint32_t _last_reported_number_of_connections; // number of connections last reported to the client (to avoid sending duplicate messages)
 
@@ -378,6 +406,19 @@ class node_impl : public peer_connection_delegate
       void fetch_next_batch_of_item_ids_from_peer( peer_connection* peer, bool reset_fork_tracking_data_for_peer = false );
 
       fc::variant_object generate_hello_user_data();
+      const std::vector<fc::ip::any_endpoint>& get_advertised_listen_endpoints();
+      bool is_ipv6_usable();
+      /// whether to try an IPv6 endpoint: a public one needs our global IPv6 (is_ipv6_usable()),
+      /// a loopback, unique local or link-local one only a route to it
+      bool is_ipv6_usable_for(const fc::ip::any_endpoint& endpoint);
+      void note_connection_result(const fc::ip::any_endpoint& remote_endpoint, bool success);
+      /// an active or handshaking connection to the peer at that endpoint, outbound or inbound
+      peer_connection_ptr get_connection_to_peer_at(const fc::ip::any_endpoint& endpoint);
+      /// whether a connection to another endpoint of the same node makes this one unnecessary
+      bool is_connected_at_alternate_endpoint(const potential_peer_record& record);
+      void remember_listen_endpoints(const peer_connection* peer);
+      /// an address we connected to turned out to be a node we are connected to at another one
+      void remember_duplicate_endpoint(const peer_connection* peer, const node_id_t& node_id);
       void parse_hello_user_data_for_peer( peer_connection* originating_peer, const fc::variant_object& user_data );
 
       void on_message( peer_connection* originating_peer,
@@ -397,6 +438,10 @@ class node_impl : public peer_connection_delegate
 
       void on_address_message( peer_connection* originating_peer,
                                const address_message& address_message_received );
+      void on_address_v2_message( peer_connection* originating_peer,
+                                  const address_v2_message& address_v2_message_received );
+      /// the reply to our address request is the last step of the handshake
+      void on_addresses_received( peer_connection* originating_peer );
 
       void on_fetch_blockchain_item_ids_message( peer_connection* originating_peer,
                                                  const fetch_blockchain_item_ids_message& fetch_blockchain_item_ids_message_received );
@@ -429,6 +474,17 @@ class node_impl : public peer_connection_delegate
 
       void on_check_firewall_reply_message(peer_connection* originating_peer,
                                            const check_firewall_reply_message& check_firewall_reply_message_received);
+      void on_check_firewall_v2_message(peer_connection* originating_peer,
+                                        const check_firewall_v2_message& check_firewall_message_received);
+      void on_check_firewall_v2_reply_message(peer_connection* originating_peer,
+                                              const check_firewall_v2_reply_message& check_firewall_reply_message_received);
+      /// check_firewall and check_firewall_v2: v2 carries an endpoint of either family
+      void handle_check_firewall(peer_connection* originating_peer, const node_id_t& node_id,
+                                 const fc::ip::any_endpoint& endpoint_to_check, bool v2);
+      void handle_check_firewall_reply(peer_connection* originating_peer, const node_id_t& node_id,
+                                       const fc::ip::any_endpoint& endpoint_checked, firewall_check_result result, bool v2);
+      void send_firewall_check_reply(peer_connection* peer, const node_id_t& node_id,
+                                     const fc::ip::any_endpoint& endpoint, firewall_check_result result, bool v2);
 
       void on_get_current_connections_request_message(peer_connection* originating_peer,
                                                       const get_current_connections_request_message& get_current_connections_request_message_received);
@@ -456,15 +512,22 @@ class node_impl : public peer_connection_delegate
 
       void accept_connection_task(peer_connection_ptr new_peer);
       void accept_loop();
+      void accept_loop(fc::tcp_server& server, const std::function<bool()>& canceled);
+      /// the local endpoint to bind an outbound connection to: a listening endpoint of the family of the peer
+      fc::optional<fc::ip::any_endpoint> local_endpoint_for(const fc::ip::any_endpoint& remote_endpoint) const;
+      std::vector<fc::ip::any_endpoint> get_listening_endpoints() const;
+      void add_listen_endpoint(const fc::ip::any_endpoint& ep);
+      void set_advertised_endpoints(const std::vector<fc::ip::any_endpoint>& endpoints);
+      void set_advertise_ipv6(bool advertise);
       void send_hello_message(const peer_connection_ptr& peer);
-      void connect_to_task(peer_connection_ptr new_peer, const fc::ip::endpoint& remote_endpoint);
-      bool is_connection_to_endpoint_in_progress(const fc::ip::endpoint& remote_endpoint);
+      void connect_to_task(peer_connection_ptr new_peer, const fc::ip::any_endpoint& remote_endpoint);
+      bool is_connection_to_endpoint_in_progress(const fc::ip::any_endpoint& remote_endpoint);
 
       void move_peer_to_active_list(const peer_connection_ptr& peer);
       void move_peer_to_closing_list(const peer_connection_ptr& peer);
       void move_peer_to_terminating_list(const peer_connection_ptr& peer);
 
-      peer_connection_ptr get_connection_to_endpoint( const fc::ip::endpoint& remote_endpoint );
+      peer_connection_ptr get_connection_to_endpoint( const fc::ip::any_endpoint& remote_endpoint );
 
       void dump_node_status();
 
@@ -481,14 +544,16 @@ class node_impl : public peer_connection_delegate
       void load_configuration( const fc::path& configuration_directory );
       void listen_to_p2p_network();
       void connect_to_p2p_network();
-      void add_node( const fc::ip::endpoint& ep );
+      void add_node( const fc::ip::any_endpoint& ep );
+      void set_p2p_tls_options( const p2p_tls_options& options );
+      void set_peer_transport( const fc::ip::any_endpoint& ep, bool tls, const fc::optional<std::string>& server_name );
       void initiate_connect_to(const peer_connection_ptr& peer);
-      void connect_to_endpoint(const fc::ip::endpoint& ep);
-      void listen_on_endpoint(const fc::ip::endpoint& ep , bool wait_if_not_available);
+      void connect_to_endpoint(const fc::ip::any_endpoint& ep);
+      void listen_on_endpoint(const fc::ip::any_endpoint& ep , bool wait_if_not_available);
       void accept_incoming_connections(bool accept);
       void listen_on_port( uint16_t port, bool wait_if_not_available );
 
-      fc::ip::endpoint         get_actual_listening_endpoint() const;
+      fc::ip::any_endpoint         get_actual_listening_endpoint() const;
       std::vector<peer_status> get_connected_peers() const;
       uint32_t                 get_connection_count() const;
 

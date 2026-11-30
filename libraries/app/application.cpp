@@ -45,6 +45,9 @@
 #include <fc/rpc/api_connection.hpp>
 #include <fc/rpc/websocket_api.hpp>
 #include <fc/network/resolve.hpp>
+#include <fc/network/local_address.hpp>
+
+#include <algorithm>
 #include <fc/crypto/base64.hpp>
 
 #include <boost/filesystem/path.hpp>
@@ -125,46 +128,53 @@ void application_impl::reset_p2p_node(const fc::path& data_dir)
    _p2p_network->load_configuration(data_dir / "p2p");
    _p2p_network->set_node_delegate(this);
 
+   net::p2p_tls_options tls_options;
+   if( _options->count("p2p-tls") )
+      tls_options.mode = net::p2p_tls_mode_from_string( _options->at("p2p-tls").as<string>() );
+   if( _options->count("p2p-tls-cert") )
+      tls_options.certificate_file = fc::path( _options->at("p2p-tls-cert").as<string>() );
+   if( _options->count("p2p-tls-key") )
+      tls_options.private_key_file = fc::path( _options->at("p2p-tls-key").as<string>() );
+   _p2p_network->set_p2p_tls_options( tls_options );
+
+   // A seed node is host:port, optionally as tls://host:port (connect over TLS right away) and
+   // with ?sni=name (the name to send in TLS for a host given as an IP address)
+   auto add_seed_node = [this]( const string& seed ) {
+      std::vector<fc::ip::any_endpoint> result;
+      try {
+         seed_node_address address = parse_seed_node_address( seed );
+         std::vector<fc::ip::any_endpoint> endpoints = resolve_string_to_ip_endpoints( address.host_and_port );
+         for( const fc::ip::any_endpoint& endpoint : endpoints )
+         {
+            ilog( "Adding seed node ${endpoint}", ("endpoint", endpoint) );
+            if( address.tls || address.server_name )
+               _p2p_network->set_peer_transport( endpoint, address.tls, address.server_name );
+            _p2p_network->add_node( endpoint );
+            result.push_back( endpoint );
+         }
+      } catch( const fc::exception& e ) {
+         wlog( "caught exception ${e} while adding seed node ${endpoint}",
+                  ("e", e.to_detail_string())("endpoint", seed) );
+      }
+      return result;
+   };
+
    // Connections to --seed-node peers are opened once the P2P node is running, see below
-   std::vector<fc::ip::endpoint> seed_node_endpoints;
+   std::vector<fc::ip::any_endpoint> seed_node_endpoints;
    if( _options->count("seed-node") )
    {
-      auto seeds = _options->at("seed-node").as<vector<string>>();
-      for( const string& endpoint_string : seeds )
+      for( const string& seed : _options->at("seed-node").as<vector<string>>() )
       {
-         try {
-            std::vector<fc::ip::endpoint> endpoints = resolve_string_to_ip_endpoints(endpoint_string);
-            for (const fc::ip::endpoint& endpoint : endpoints)
-            {
-               ilog("Adding seed node ${endpoint}", ("endpoint", endpoint));
-               _p2p_network->add_node(endpoint);
-               seed_node_endpoints.push_back(endpoint);
-            }
-         } catch( const fc::exception& e ) {
-            wlog( "caught exception ${e} while adding seed node ${endpoint}",
-                     ("e", e.to_detail_string())("endpoint", endpoint_string) );
-         }
+         std::vector<fc::ip::any_endpoint> endpoints = add_seed_node( seed );
+         seed_node_endpoints.insert( seed_node_endpoints.end(), endpoints.begin(), endpoints.end() );
       }
    }
 
    if( _options->count("seed-nodes") )
    {
       auto seeds_str = _options->at("seed-nodes").as<string>();
-      auto seeds = fc::json::from_string(seeds_str).as<vector<string>>(2);
-      for( const string& endpoint_string : seeds )
-      {
-         try {
-            std::vector<fc::ip::endpoint> endpoints = resolve_string_to_ip_endpoints(endpoint_string);
-            for (const fc::ip::endpoint& endpoint : endpoints)
-            {
-               ilog("Adding seed node ${endpoint}", ("endpoint", endpoint));
-               _p2p_network->add_node(endpoint);
-            }
-         } catch( const fc::exception& e ) {
-            wlog( "caught exception ${e} while adding seed node ${endpoint}",
-                     ("e", e.to_detail_string())("endpoint", endpoint_string) );
-         }
-      }
+      for( const string& seed : fc::json::from_string(seeds_str).as<vector<string>>(2) )
+         add_seed_node( seed );
    }
    else
    {
@@ -172,26 +182,39 @@ void application_impl::reset_p2p_node(const fc::path& data_dir)
       vector<string> seeds = {
          #include "../egenesis/seed-nodes.txt"
       };
-      for( const string& endpoint_string : seeds )
-      {
-         try {
-            std::vector<fc::ip::endpoint> endpoints = resolve_string_to_ip_endpoints(endpoint_string);
-            for (const fc::ip::endpoint& endpoint : endpoints)
-            {
-               ilog("Adding seed node ${endpoint}", ("endpoint", endpoint));
-               _p2p_network->add_node(endpoint);
-            }
-         } catch( const fc::exception& e ) {
-            wlog( "caught exception ${e} while adding seed node ${endpoint}",
-                     ("e", e.to_detail_string())("endpoint", endpoint_string) );
-         }
-      }
+      for( const string& seed : seeds )
+         add_seed_node( seed );
    }
 
+   // --p2p-endpoint may be given more than once (e.g. IPv4 and IPv6 on different ports); the
+   // tests set it as a single string
+   std::vector<std::string> p2p_endpoints;
    if( _options->count("p2p-endpoint") )
-      _p2p_network->listen_on_endpoint(fc::ip::endpoint::from_string(_options->at("p2p-endpoint").as<string>()), true);
+   {
+      const boost::any& value = _options->at("p2p-endpoint").value();
+      if( const auto* list = boost::any_cast<std::vector<std::string>>( &value ) )
+         p2p_endpoints = *list;
+      else
+         p2p_endpoints.push_back( boost::any_cast<std::string>( value ) );
+   }
+   if( !p2p_endpoints.empty() )
+   {
+      _p2p_network->listen_on_endpoint(fc::ip::any_endpoint::from_string(p2p_endpoints.front()), true);
+      for( size_t i = 1; i < p2p_endpoints.size(); ++i )
+         _p2p_network->add_listen_endpoint( fc::ip::any_endpoint::from_string(p2p_endpoints[i]) );
+   }
    else
       _p2p_network->listen_on_port(0, false);
+
+   if( _options->count("p2p-advertise") )
+   {
+      std::vector<fc::ip::any_endpoint> advertised;
+      for( const std::string& endpoint : _options->at("p2p-advertise").as<std::vector<std::string>>() )
+         advertised.push_back( fc::ip::any_endpoint::from_string( endpoint ) );
+      _p2p_network->set_advertised_endpoints( advertised );
+   }
+   if( _options->count("p2p-advertise-v6") )
+      _p2p_network->set_advertise_ipv6( _options->at("p2p-advertise-v6").as<bool>() );
    _p2p_network->listen_to_p2p_network();
    ilog("Configured p2p node to listen on ${ip}", ("ip", _p2p_network->get_actual_listening_endpoint()));
 
@@ -204,7 +227,7 @@ void application_impl::reset_p2p_node(const fc::path& data_dir)
    // "not accepting any more incoming connections". A connection opened before that point
    // could get its hello answer too early, and the peer was then retried only after
    // GRAPHENE_NET_DEFAULT_PEER_CONNECTION_RETRY_TIME (30 s).
-   for( const fc::ip::endpoint& endpoint : seed_node_endpoints )
+   for( const fc::ip::any_endpoint& endpoint : seed_node_endpoints )
    {
       try {
          _p2p_network->connect_to_endpoint(endpoint);
@@ -215,26 +238,94 @@ void application_impl::reset_p2p_node(const fc::path& data_dir)
    }
 } FC_CAPTURE_AND_RETHROW() }
 
-std::vector<fc::ip::endpoint> application_impl::resolve_string_to_ip_endpoints(const std::string& endpoint_string)
+seed_node_address parse_seed_node_address( const std::string& seed )
+{
+   seed_node_address result;
+   std::string rest = boost::algorithm::trim_copy( seed );
+   const std::string tls_scheme = "tls://";
+   if( boost::algorithm::istarts_with( rest, tls_scheme ) )
+   {
+      result.tls = true;
+      rest = rest.substr( tls_scheme.size() );
+   }
+   std::string::size_type query_pos = rest.find( '?' );
+   if( query_pos != std::string::npos )
+   {
+      std::vector<std::string> parameters;
+      std::string query = rest.substr( query_pos + 1 );
+      boost::algorithm::split( parameters, query, boost::algorithm::is_any_of("&") );
+      for( const std::string& parameter : parameters )
+      {
+         if( boost::algorithm::istarts_with( parameter, "sni=" ) && parameter.size() > 4 )
+            result.server_name = parameter.substr( 4 );
+         else if( !parameter.empty() )
+            FC_THROW( "Unknown parameter \"${p}\" in seed node \"${seed}\"", ("p", parameter)("seed", seed) );
+      }
+      rest = rest.substr( 0, query_pos );
+   }
+   result.host_and_port = rest;
+   if( !result.server_name )
+   {
+      // A host name goes into TLS as SNI; an IP address, IPv4 or IPv6, must not (RFC 6066)
+      std::string host = split_host_and_port( rest ).first;
+      boost::system::error_code error;
+      boost::asio::ip::make_address( host, error );
+      if( error && !host.empty() )
+         result.server_name = host;
+   }
+   return result;
+}
+
+std::pair<std::string, std::string> split_host_and_port( const std::string& host_and_port )
+{
+   if( !host_and_port.empty() && host_and_port[0] == '[' )
+   {
+      std::string::size_type close = host_and_port.find( ']' );
+      FC_ASSERT( close != std::string::npos && close + 1 < host_and_port.size() && host_and_port[close + 1] == ':',
+                 "Expected [IPv6 address]:port in \"${s}\"", ("s", host_and_port) );
+      return { host_and_port.substr( 1, close - 1 ), host_and_port.substr( close + 2 ) };
+   }
+   std::string::size_type colon_pos = host_and_port.find( ':' );
+   FC_ASSERT( colon_pos != std::string::npos, "Missing required port number in endpoint string \"${s}\"",
+              ("s", host_and_port) );
+   FC_ASSERT( host_and_port.find( ':', colon_pos + 1 ) == std::string::npos,
+              "An IPv6 address must be in brackets: [address]:port, not \"${s}\"", ("s", host_and_port) );
+   return { host_and_port.substr( 0, colon_pos ), host_and_port.substr( colon_pos + 1 ) };
+}
+
+std::vector<fc::ip::any_endpoint> without_nat64( std::vector<fc::ip::any_endpoint> endpoints, bool ipv4_works )
+{
+   const bool has_ipv4 = std::any_of( endpoints.begin(), endpoints.end(),
+                                      []( const fc::ip::any_endpoint& e ) { return e.is_v4(); } );
+   if( has_ipv4 && ipv4_works )
+      endpoints.erase( std::remove_if( endpoints.begin(), endpoints.end(),
+                                       []( const fc::ip::any_endpoint& e ) { return e.get_address().is_nat64(); } ),
+                       endpoints.end() );
+   return endpoints;
+}
+
+std::vector<fc::ip::any_endpoint> application_impl::resolve_string_to_ip_endpoints(const std::string& endpoint_string)
 {
    try
    {
-      string::size_type colon_pos = endpoint_string.find(':');
-      if (colon_pos == std::string::npos)
-         FC_THROW("Missing required port number in endpoint string \"${endpoint_string}\"",
-                  ("endpoint_string", endpoint_string));
-      std::string port_string = endpoint_string.substr(colon_pos + 1);
+      const auto host_and_port = split_host_and_port( endpoint_string );
+      const std::string& hostname = host_and_port.first;
+      const std::string& port_string = host_and_port.second;
       try
       {
          uint16_t port = boost::lexical_cast<uint16_t>(port_string);
 
-         std::string hostname = endpoint_string.substr(0, colon_pos);
-         std::vector<fc::ip::endpoint> endpoints = fc::resolve(hostname, port);
+         // A and AAAA records: IPv6 addresses too
+         std::vector<fc::ip::any_endpoint> endpoints = fc::resolve_any(hostname, port);
          if (endpoints.empty())
             FC_THROW_EXCEPTION( fc::unknown_host_exception,
                                 "The host name can not be resolved: ${hostname}",
                                 ("hostname", hostname) );
-         return endpoints;
+         // IPv4 works when the system has a route to the name's IPv4 address
+         auto v4 = std::find_if( endpoints.begin(), endpoints.end(),
+                                 []( const fc::ip::any_endpoint& e ) { return e.is_v4(); } );
+         const bool ipv4_works = v4 != endpoints.end() && fc::local_address_towards( v4->get_address() ).valid();
+         return without_nat64( std::move(endpoints), ipv4_works );
       }
       catch (const boost::bad_lexical_cast&)
       {
@@ -1045,11 +1136,28 @@ void application::set_program_options(boost::program_options::options_descriptio
                                       boost::program_options::options_description& configuration_file_options) const
 {
    configuration_file_options.add_options()
-         ("p2p-endpoint", bpo::value<string>(), "Endpoint for P2P node to listen on")
+         ("p2p-endpoint", bpo::value<vector<string>>()->composing(),
+          "Endpoint for P2P node to listen on: 1.2.3.4:1776 or [2001:db8::1]:1776; "
+          "on 0.0.0.0 or [::] the node takes IPv4 and IPv6 connections (IPv4 only on a system without IPv6). "
+          "May be given more than once, e.g. for IPv4 and IPv6 on different ports")
+         ("p2p-advertise", bpo::value<vector<string>>()->composing(),
+          "Endpoint to tell peers to connect to, instead of the ones found automatically, e.g. the public address "
+          "of a node behind NAT or in a Docker network: 1.2.3.4:1776 or [2001:db8::1]:1776. May be given more than once")
+         ("p2p-advertise-v6", bpo::value<bool>()->default_value(true),
+          "Tell peers our IPv6 endpoints and check whether they can be reached; with false only IPv4 endpoints "
+          "are advertised (connections to IPv6 peers still work)")
          ("seed-node,s", bpo::value<vector<string>>()->composing(),
           "P2P nodes to connect to on startup (may specify multiple times)")
          ("seed-nodes", bpo::value<string>()->composing(),
           "JSON array of P2P nodes to connect to on startup")
+         ("p2p-tls", bpo::value<string>()->default_value("auto"),
+          "TLS for P2P connections: auto (accept TLS and plain; try TLS on outbound connections and "
+          "fall back to plain for old nodes), always (outbound connections over TLS only) or off. "
+          "A seed node given as tls://host:port is connected over TLS right away; "
+          "tls://1.2.3.4:1776?sni=example.org sends that name in TLS")
+         ("p2p-tls-cert", bpo::value<string>(),
+          "Certificate (chain) in PEM for the server side of P2P TLS; self-signed if not set")
+         ("p2p-tls-key", bpo::value<string>(), "Private key in PEM for p2p-tls-cert")
          ("checkpoint,c", bpo::value<vector<string>>()->composing(),
           "Pairs of [BLOCK_NUM,BLOCK_ID] that should be enforced as checkpoints.")
          ("rpc-endpoint", bpo::value<string>()->implicit_value("127.0.0.1:8090"),

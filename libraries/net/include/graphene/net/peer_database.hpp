@@ -27,6 +27,7 @@
 #include <graphene/protocol/types.hpp>
 
 #include <fc/network/ip.hpp>
+#include <fc/network/any_ip.hpp>
 #include <fc/time.hpp>
 #include <fc/io/enum_type.hpp>
 #include <fc/reflect/reflect.hpp>
@@ -44,21 +45,38 @@ namespace graphene { namespace net {
     last_connection_succeeded
   };
 
+  /// How to connect to a peer: what the node learned about its P2P transport
+  enum potential_peer_transport
+  {
+    transport_unknown, ///< not known yet: with TLS on "auto", try TLS and fall back to plain
+    transport_plain,   ///< an old node without TLS
+    transport_tls      ///< supports TLS (connected over it, announced it, or given as tls://)
+  };
+
   struct potential_peer_record
   {
-    fc::ip::endpoint                  endpoint;
+    fc::ip::any_endpoint                  endpoint;
     fc::time_point_sec                last_seen_time;
     fc::enum_type<uint8_t,potential_peer_last_connection_disposition> last_connection_disposition;
     fc::time_point_sec                last_connection_attempt_time;
     uint32_t                          number_of_successful_connection_attempts;
     uint32_t                          number_of_failed_connection_attempts;
     fc::optional<fc::exception>       last_error;
+    fc::enum_type<uint8_t,potential_peer_transport> transport = transport_unknown;
+    /// SNI for TLS connections to this peer, from a seed node given by name or with ?sni=
+    fc::optional<std::string>         tls_server_name;
+    /// the other endpoints of the same node (e.g. its IPv4 address for an IPv6 one), from the
+    /// endpoints it listed in its hello
+    std::vector<fc::ip::any_endpoint> alternate_endpoints;
+    /// alternate_endpoints come from the hello of the node itself, not from another node's
+    /// address_v2_message (where they only order the attempts)
+    bool                              alternate_endpoints_confirmed = false;
 
     potential_peer_record() :
       number_of_successful_connection_attempts(0),
     number_of_failed_connection_attempts(0){}
 
-    potential_peer_record(fc::ip::endpoint endpoint,
+    potential_peer_record(fc::ip::any_endpoint endpoint,
                           fc::time_point_sec last_seen_time = fc::time_point_sec(),
                           potential_peer_last_connection_disposition last_connection_disposition = never_attempted_to_connect) :
       endpoint(endpoint),
@@ -103,11 +121,11 @@ namespace graphene { namespace net {
     void close();
     void clear();
 
-    void erase(const fc::ip::endpoint& endpointToErase);
+    void erase(const fc::ip::any_endpoint& endpointToErase);
 
     void update_entry(const potential_peer_record& updatedRecord);
-    potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
-    fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::endpoint& endpointToLookup);
+    potential_peer_record lookup_or_create_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup);
+    fc::optional<potential_peer_record> lookup_entry_for_endpoint(const fc::ip::any_endpoint& endpointToLookup);
 
     typedef detail::peer_database_iterator iterator;
     iterator begin() const;

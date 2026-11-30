@@ -72,6 +72,7 @@
 #include <fc/network/ip.hpp>
 
 #include <graphene/net/node.hpp>
+#include <fc/network/local_address.hpp>
 #include <graphene/net/peer_database.hpp>
 #include <graphene/net/peer_connection.hpp>
 #include <graphene/net/stcp_socket.hpp>
@@ -127,6 +128,59 @@ namespace graphene { namespace net {
 
   namespace detail
   {
+    namespace
+    {
+      // Fields of the old messages (hello, connection_rejected, address, check_firewall,
+      // get_current_connections) hold IPv4 only. An IPv6 endpoint goes there as 0.0.0.0:0,
+      // which old nodes read as an unknown address.
+      fc::ip::endpoint legacy_endpoint( const fc::ip::any_endpoint& ep )
+      {
+        const fc::optional<fc::ip::endpoint> legacy = ep.to_legacy();
+        return legacy ? *legacy : fc::ip::endpoint();
+      }
+      fc::ip::address legacy_address( const fc::ip::any_address& a )
+      {
+        const fc::optional<fc::ip::address> legacy = a.to_legacy();
+        return legacy ? *legacy : fc::ip::address();
+      }
+
+      // On a wildcard address (0.0.0.0 or [::]) listens on [::], which takes IPv4 connections
+      // too, and falls back to 0.0.0.0 on a system without IPv6. A specific address is used as
+      // given.
+      void listen_on( fc::tcp_server& server, const fc::ip::any_endpoint& endpoint, bool reuse_address )
+      {
+        if( !endpoint.get_address().is_unspecified() )
+        {
+          if( reuse_address )
+            server.set_reuse_address();
+          server.listen( endpoint );
+          return;
+        }
+        try
+        {
+          if( reuse_address )
+            server.set_reuse_address();
+          server.listen( fc::ip::any_endpoint( fc::ip::any_address::v6_any(), endpoint.port() ) );
+          return;
+        }
+        catch( const fc::exception& e )
+        {
+          if( endpoint.is_v6() )
+            throw;
+          wlog( "unable to listen on [::]:${port}, listening on IPv4 only: ${e}",
+                ("port", endpoint.port())("e", e.to_string()) );
+          server.close();
+        }
+        if( reuse_address )
+          server.set_reuse_address();
+        server.listen( endpoint.port() );
+      }
+
+      // Addresses that only pick a route for local_address_towards(); nothing is sent there
+      const fc::ip::any_address route_probe_v4( "192.0.2.1" );
+      const fc::ip::any_address route_probe_v6( "2001:db8::1" );
+    }
+
     namespace bmi = boost::multi_index;
     class blockchain_tied_message_cache
     {
@@ -233,7 +287,7 @@ namespace graphene { namespace net {
     {
       node_configuration() : accept_incoming_connections(true), wait_if_endpoint_is_busy(true) {}
 
-      fc::ip::endpoint listen_endpoint;
+      fc::ip::any_endpoint listen_endpoint;
       bool accept_incoming_connections;
       bool wait_if_endpoint_is_busy;
       /**
@@ -332,7 +386,7 @@ namespace graphene { namespace net { namespace detail {
 
       for (const peer_connection_ptr& active_peer : _active_connections)
       {
-        fc::optional<fc::ip::endpoint> inbound_endpoint = active_peer->get_endpoint_for_connecting();
+        fc::optional<fc::ip::any_endpoint> inbound_endpoint = active_peer->get_endpoint_for_connecting();
         if (inbound_endpoint)
         {
           fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*inbound_endpoint);
@@ -414,11 +468,25 @@ namespace graphene { namespace net { namespace detail {
             bool initiated_connection_this_pass = false;
             _potential_peer_database_updated = false;
 
+            // IPv6 addresses first, then IPv4: a node with both is connected over IPv6
+            for (int pass = 0; pass < 2; ++pass)
             for (peer_database::iterator iter = _potential_peer_db.begin();
                  iter != _potential_peer_db.end() && is_wanting_new_connections();
                  ++iter)
             {
-              fc::microseconds delay_until_retry = fc::seconds((iter->number_of_failed_connection_attempts + 1) * _peer_connection_retry_timeout);
+              if (iter->endpoint.is_v6() != (pass == 0))
+                continue;
+              if (iter->endpoint.is_v6() && !is_ipv6_usable_for(iter->endpoint))
+                continue;
+              if (is_connected_at_alternate_endpoint(*iter))
+                continue;
+
+              // the delay grows with each failed attempt, up to a cap, so that a peer we lost together
+              // with all the others (our own network went down for a while) is retried within minutes,
+              // not hours, once the network is back
+              uint32_t retry_multiplier = std::min<uint32_t>(iter->number_of_failed_connection_attempts + 1,
+                                                             GRAPHENE_NET_MAX_PEER_CONNECTION_RETRY_MULTIPLIER);
+              fc::microseconds delay_until_retry = fc::seconds(retry_multiplier * _peer_connection_retry_timeout);
 
               if (!is_connection_to_endpoint_in_progress(iter->endpoint) &&
                   ((iter->last_connection_disposition != last_connection_failed &&
@@ -869,6 +937,7 @@ namespace graphene { namespace net { namespace detail {
         fc::time_point active_disconnect_threshold = fc::time_point::now() - fc::seconds(active_disconnect_timeout);
         fc::time_point active_send_keepalive_threshold = fc::time_point::now() - fc::seconds(active_send_keepalive_timeout);
         fc::time_point active_ignored_request_threshold = fc::time_point::now() - active_ignored_request_timeout;
+        fc::time_point sync_item_ids_threshold = fc::time_point::now() - fc::seconds(GRAPHENE_NET_SYNC_ITEM_IDS_TIMEOUT);
         for( const peer_connection_ptr& active_peer : _active_connections )
         {
           if( active_peer->connection_initiation_time < active_disconnect_threshold &&
@@ -890,7 +959,7 @@ namespace graphene { namespace net { namespace detail {
             }
             if (!disconnect_due_to_request_timeout &&
                 active_peer->item_ids_requested_from_peer &&
-                active_peer->item_ids_requested_from_peer->get<1>() < active_ignored_request_threshold)
+                active_peer->item_ids_requested_from_peer->get<1>() < sync_item_ids_threshold)
               {
                 wlog("Disconnecting peer ${peer} because they didn't respond to my request for sync item ids after ${synopsis}",
                       ("peer", active_peer->get_remote_endpoint())
@@ -1318,6 +1387,15 @@ namespace graphene { namespace net { namespace detail {
       case core_message_type_enum::get_current_connections_reply_message_type:
         on_get_current_connections_reply_message(originating_peer, received_message.as<get_current_connections_reply_message>());
         break;
+      case core_message_type_enum::address_v2_message_type:
+        on_address_v2_message(originating_peer, received_message.as<address_v2_message>());
+        break;
+      case core_message_type_enum::check_firewall_v2_message_type:
+        on_check_firewall_v2_message(originating_peer, received_message.as<check_firewall_v2_message>());
+        break;
+      case core_message_type_enum::check_firewall_v2_reply_message_type:
+        on_check_firewall_v2_reply_message(originating_peer, received_message.as<check_firewall_v2_reply_message>());
+        break;
 
       default:
         // ignore any message in between core_message_type_first and _last that we don't handle above
@@ -1344,7 +1422,7 @@ namespace graphene { namespace net { namespace detail {
       user_data["platform"] = "osx";
 #elif defined( __linux__ )
       user_data["platform"] = "linux";
-#elif defined( _MSC_VER )
+#elif defined( _WIN32 )   // MSVC and MinGW (the Windows build is MinGW, which has no _MSC_VER)
       user_data["platform"] = "win32";
 #else
       user_data["platform"] = "other";
@@ -1361,8 +1439,135 @@ namespace graphene { namespace net { namespace detail {
       if (!_hard_fork_block_numbers.empty())
         user_data["last_known_fork_block_number"] = _hard_fork_block_numbers.back();
 
+      // Lets peers connect to us over TLS right away; old nodes ignore unknown keys
+      if (_tls_context)
+        user_data["p2p_transports"] = fc::variant( std::vector<std::string>{ "tls" }, 2 );
+
+      // address_v2_message and check_firewall_v2_message are understood
+      user_data["p2p_ipv6"] = true;
+
+      // The endpoints to connect to us at, IPv6 included: the fields of the hello itself hold
+      // one IPv4 address
+      const std::vector<fc::ip::any_endpoint>& listen_endpoints = get_advertised_listen_endpoints();
+      if (!listen_endpoints.empty())
+      {
+        std::vector<std::string> strings;
+        for (const fc::ip::any_endpoint& endpoint : listen_endpoints)
+          strings.push_back(endpoint.to_string());
+        user_data["listen_endpoints"] = fc::variant( strings, 2 );
+      }
+
       return user_data;
     }
+
+    const std::vector<fc::ip::any_endpoint>& node_impl::get_advertised_listen_endpoints()
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      if (now - _advertised_listen_endpoints_time < fc::minutes(1))
+        return _advertised_listen_endpoints;
+      _advertised_listen_endpoints_time = now;
+      _advertised_listen_endpoints.clear();
+      if (!_node_configuration.accept_incoming_connections || _actual_listening_endpoint.port() == 0)
+        return _advertised_listen_endpoints;
+
+      // Not while the firewall check found it unreachable (a router dropping inbound IPv6):
+      // peers would only wait for a connection that fails. Checked again after a while.
+      if (_is_firewalled_v6 == firewalled_state::firewalled &&
+          now - _firewall_check_v6_time > fc::seconds(GRAPHENE_NET_IPV6_FIREWALL_RECHECK_SECONDS))
+        _is_firewalled_v6 = firewalled_state::unknown;
+      const bool advertise_v6 = _advertise_ipv6 && _is_firewalled_v6 != firewalled_state::firewalled;
+      auto add = [this, advertise_v6](const fc::ip::any_endpoint& endpoint) {
+        if ((endpoint.is_v4() || advertise_v6) &&
+            std::find(_advertised_listen_endpoints.begin(), _advertised_listen_endpoints.end(), endpoint) == _advertised_listen_endpoints.end())
+          _advertised_listen_endpoints.push_back(endpoint);
+      };
+
+      if (!_configured_advertised_endpoints.empty())
+      {
+        // as the operator gave them (--p2p-advertise)
+        for (const fc::ip::any_endpoint& endpoint : _configured_advertised_endpoints)
+          add(endpoint);
+        return _advertised_listen_endpoints;
+      }
+
+      for (const fc::ip::any_endpoint& listening : get_listening_endpoints())
+      {
+        const uint16_t port = listening.port();
+        const fc::ip::any_address& listening_address = listening.get_address();
+        if (!listening_address.is_unspecified())
+        {
+          // a specific address, as the operator gave it
+          add(listening);
+          continue;
+        }
+        // IPv4, if the listener takes it ([::] does): the public endpoint the firewall check
+        // found (we may be behind NAT), or our address if it is public
+        if (_is_firewalled == firewalled_state::not_firewalled && _publicly_visible_listening_endpoint)
+          add(*_publicly_visible_listening_endpoint);
+        else
+        {
+          fc::optional<fc::ip::any_address> v4 = fc::local_address_towards(route_probe_v4);
+          if (v4 && v4->is_public())
+            add(fc::ip::any_endpoint(*v4, port));
+        }
+        // IPv6, if the listener takes it: there is no NAT, our address is the one to connect to
+        if (listening_address.is_v6())
+        {
+          fc::optional<fc::ip::any_address> v6 = fc::local_address_towards(route_probe_v6);
+          if (v6 && v6->is_v6() && v6->is_public())
+            add(fc::ip::any_endpoint(*v6, port));
+        }
+      }
+      return _advertised_listen_endpoints;
+    }
+
+    std::vector<fc::ip::any_endpoint> node_impl::get_listening_endpoints() const
+    {
+      VERIFY_CORRECT_THREAD();
+      std::vector<fc::ip::any_endpoint> endpoints;
+      if (_actual_listening_endpoint.port() != 0)
+        endpoints.push_back(_actual_listening_endpoint);
+      endpoints.insert(endpoints.end(), _extra_actual_listening_endpoints.begin(), _extra_actual_listening_endpoints.end());
+      return endpoints;
+    }
+
+    fc::optional<fc::ip::any_endpoint> node_impl::local_endpoint_for(const fc::ip::any_endpoint& remote_endpoint) const
+    {
+      VERIFY_CORRECT_THREAD();
+      // The outbound connection goes out from a listening port, so that the peer can see
+      // whether we accept connections; the local address must be of the family of the remote
+      // one, and a listener on [::] serves IPv4 too
+      const std::vector<fc::ip::any_endpoint> listening = get_listening_endpoints();
+      for (const fc::ip::any_endpoint& endpoint : listening)
+        if (endpoint.is_v6() == remote_endpoint.is_v6())
+          return endpoint;
+      for (const fc::ip::any_endpoint& endpoint : listening)
+        if (endpoint.is_v6() && endpoint.get_address().is_unspecified() && remote_endpoint.is_v4())
+          return fc::ip::any_endpoint(fc::ip::any_address::v4_any(), endpoint.port());
+      return fc::optional<fc::ip::any_endpoint>();
+    }
+
+    void node_impl::add_listen_endpoint(const fc::ip::any_endpoint& ep)
+    {
+      VERIFY_CORRECT_THREAD();
+      _extra_listen_endpoints.push_back(ep);
+    }
+
+    void node_impl::set_advertised_endpoints(const std::vector<fc::ip::any_endpoint>& endpoints)
+    {
+      VERIFY_CORRECT_THREAD();
+      _configured_advertised_endpoints = endpoints;
+      _advertised_listen_endpoints_time = fc::time_point();
+    }
+
+    void node_impl::set_advertise_ipv6(bool advertise)
+    {
+      VERIFY_CORRECT_THREAD();
+      _advertise_ipv6 = advertise;
+      _advertised_listen_endpoints_time = fc::time_point();
+    }
+
     void node_impl::parse_hello_user_data_for_peer(peer_connection* originating_peer, const fc::variant_object& user_data)
     {
       VERIFY_CORRECT_THREAD();
@@ -1383,6 +1588,55 @@ namespace graphene { namespace net { namespace detail {
         originating_peer->node_id = user_data["node_id"].as<node_id_t>(1);
       if (user_data.contains("last_known_fork_block_number"))
         originating_peer->last_known_fork_block_number = user_data["last_known_fork_block_number"].as<uint32_t>(1);
+      if (user_data.contains("p2p_ipv6"))
+        originating_peer->supports_p2p_ipv6 = true;
+      if (user_data.contains("listen_endpoints"))
+      {
+        originating_peer->listen_endpoints.clear();
+        try
+        {
+          for (const std::string& s : user_data["listen_endpoints"].as<std::vector<std::string>>(2))
+          {
+            if (originating_peer->listen_endpoints.size() >= GRAPHENE_NET_MAX_LISTEN_ENDPOINTS)
+              break;
+            try
+            {
+              fc::ip::any_endpoint endpoint = fc::ip::any_endpoint::from_string(s);
+              if (endpoint.port() != 0 && !endpoint.get_address().is_unspecified() &&
+                  !endpoint.get_address().is_multicast())
+                originating_peer->listen_endpoints.push_back(endpoint);
+            }
+            catch (const fc::exception&)
+            {
+              dlog("ignoring a bad listen endpoint ${s} of peer ${peer}", ("s", s)("peer", originating_peer->get_remote_endpoint()));
+            }
+          }
+        }
+        catch (const fc::exception&)
+        {
+          dlog("ignoring bad listen_endpoints of peer ${peer}", ("peer", originating_peer->get_remote_endpoint()));
+        }
+      }
+      if (user_data.contains("p2p_transports"))
+      {
+        // The peer supports TLS: connect to it over TLS from now on, even when an earlier try
+        // marked its address as an old node
+        std::vector<std::string> transports = user_data["p2p_transports"].as<std::vector<std::string>>(2);
+        std::vector<fc::ip::any_endpoint> endpoints = originating_peer->listen_endpoints;
+        fc::optional<fc::ip::any_endpoint> endpoint = originating_peer->get_endpoint_for_connecting();
+        if (endpoint)
+          endpoints.push_back(*endpoint);
+        if (std::find(transports.begin(), transports.end(), "tls") != transports.end())
+          for (const fc::ip::any_endpoint& peer_endpoint : endpoints)
+          {
+            fc::optional<potential_peer_record> record = _potential_peer_db.lookup_entry_for_endpoint(peer_endpoint);
+            if (record && record->transport != transport_tls)
+            {
+              record->transport = transport_tls;
+              _potential_peer_db.update_entry(*record);
+            }
+          }
+      }
     }
 
     void node_impl::on_hello_message( peer_connection* originating_peer, const hello_message& hello_message_received )
@@ -1433,7 +1687,7 @@ namespace graphene { namespace net { namespace detail {
           wlog("Invalid signature in hello message from peer ${peer}", ("peer", originating_peer->get_remote_endpoint()));
           std::string rejection_message("Invalid signature in hello message");
           connection_rejected_message connection_rejected(_user_agent_string, core_protocol_version,
-                                                          originating_peer->get_socket().remote_endpoint(),
+                                                          legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                           rejection_reason_code::invalid_hello_message,
                                                           rejection_message);
 
@@ -1450,7 +1704,7 @@ namespace graphene { namespace net { namespace detail {
           rejection_message << "You're on a different chain than I am.  I'm on " << _chain_id.str() <<
                               " and you're on " << hello_message_received.chain_id.str();
           connection_rejected_message connection_rejected(_user_agent_string, core_protocol_version,
-                                                          originating_peer->get_socket().remote_endpoint(),
+                                                          legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                           rejection_reason_code::different_chain,
                                                           rejection_message.str());
 
@@ -1480,7 +1734,7 @@ namespace graphene { namespace net { namespace detail {
               std::ostringstream rejection_message;
               rejection_message << "Your client is outdated -- you can only understand blocks up to #" << next_fork_block_number << ", but I'm already on block #" << head_block_num;
               connection_rejected_message connection_rejected(_user_agent_string, core_protocol_version,
-                                                              originating_peer->get_socket().remote_endpoint(),
+                                                              legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                               rejection_reason_code::unspecified,
                                                               rejection_message.str() );
 
@@ -1500,12 +1754,12 @@ namespace graphene { namespace net { namespace detail {
           connection_rejected_message connection_rejected;
           if (_node_id == originating_peer->node_id)
             connection_rejected = connection_rejected_message(_user_agent_string, core_protocol_version,
-                                                              originating_peer->get_socket().remote_endpoint(),
+                                                              legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                               rejection_reason_code::connected_to_self,
                                                               "I'm connecting to myself");
           else
             connection_rejected = connection_rejected_message(_user_agent_string, core_protocol_version,
-                                                              originating_peer->get_socket().remote_endpoint(),
+                                                              legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                               rejection_reason_code::already_connected,
                                                               "I'm already connected to you");
           originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
@@ -1513,13 +1767,15 @@ namespace graphene { namespace net { namespace detail {
           dlog("Received a hello_message from peer ${peer} that I'm already connected to (with id ${id}), rejection",
                ("peer", originating_peer->get_remote_endpoint())
                ("id", originating_peer->node_id));
+          if (_node_id != peer_node_id)
+            remember_duplicate_endpoint(originating_peer, peer_node_id);
         }
 #ifdef ENABLE_P2P_DEBUGGING_API
         else if(!_allowed_peers.empty() &&
                 _allowed_peers.find(originating_peer->node_id) == _allowed_peers.end())
         {
           connection_rejected_message connection_rejected(_user_agent_string, core_protocol_version,
-                                                          originating_peer->get_socket().remote_endpoint(),
+                                                          legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                           rejection_reason_code::blocked,
                                                           "you are not in my allowed_peers list");
           originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
@@ -1535,11 +1791,22 @@ namespace graphene { namespace net { namespace detail {
           // in the hello message, the peer sent us the IP address and port it thought it was connecting from.
           // If they match the IP and port we see, we assume that they're actually on the internet and they're not
           // firewalled.
-          fc::ip::endpoint peers_actual_outbound_endpoint = originating_peer->get_socket().remote_endpoint();
-          if( peers_actual_outbound_endpoint.get_address() == originating_peer->inbound_address &&
+          //
+          // A new node also lists the endpoints it listens on ("listen_endpoints"), IPv6 among them:
+          // the address field of the hello holds IPv4 only. A listed endpoint at the address we
+          // see, with the port we see being the one the peer says it connects from, counts the same.
+          fc::ip::any_endpoint peers_actual_outbound_endpoint = originating_peer->get_socket().remote_any_endpoint();
+          fc::optional<fc::ip::any_endpoint> declared_listen_endpoint;
+          for (const fc::ip::any_endpoint& endpoint : originating_peer->listen_endpoints)
+            if (endpoint.get_address() == peers_actual_outbound_endpoint.get_address())
+            {
+              declared_listen_endpoint = endpoint;
+              break;
+            }
+          if( (declared_listen_endpoint || peers_actual_outbound_endpoint.get_address() == originating_peer->inbound_address) &&
               peers_actual_outbound_endpoint.port() == originating_peer->outbound_port )
           {
-            if( originating_peer->inbound_port == 0 )
+            if( !declared_listen_endpoint && originating_peer->inbound_port == 0 )
             {
               dlog( "peer does not appear to be firewalled, but they did not give an inbound port so I'm treating them as if they are." );
               originating_peer->is_firewalled = firewalled_state::firewalled;
@@ -1547,7 +1814,8 @@ namespace graphene { namespace net { namespace detail {
             else
             {
               // peer is not firewalled, add it to our database
-              fc::ip::endpoint peers_inbound_endpoint(originating_peer->inbound_address, originating_peer->inbound_port);
+              fc::ip::any_endpoint peers_inbound_endpoint = declared_listen_endpoint ? *declared_listen_endpoint :
+                  fc::ip::any_endpoint(originating_peer->inbound_address, originating_peer->inbound_port);
               potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(peers_inbound_endpoint);
               _potential_peer_db.update_entry(updated_peer_record);
               originating_peer->is_firewalled = firewalled_state::not_firewalled;
@@ -1556,15 +1824,17 @@ namespace graphene { namespace net { namespace detail {
           else
           {
             dlog("peer is firewalled: they think their outbound endpoint is ${reported_endpoint}, but I see it as ${actual_endpoint}",
-                 ("reported_endpoint", fc::ip::endpoint(originating_peer->inbound_address, originating_peer->outbound_port))
+                 ("reported_endpoint", fc::ip::any_endpoint(originating_peer->inbound_address, originating_peer->outbound_port))
                  ("actual_endpoint", peers_actual_outbound_endpoint));
             originating_peer->is_firewalled = firewalled_state::firewalled;
           }
 
+          remember_listen_endpoints(originating_peer);
+
           if (!is_accepting_new_connections())
           {
             connection_rejected_message connection_rejected(_user_agent_string, core_protocol_version,
-                                                            originating_peer->get_socket().remote_endpoint(),
+                                                            legacy_endpoint(originating_peer->get_socket().remote_any_endpoint()),
                                                             rejection_reason_code::not_accepting_connections,
                                                             "not accepting any more incoming connections");
             originating_peer->their_state = peer_connection::their_connection_state::connection_rejected;
@@ -1607,7 +1877,16 @@ namespace graphene { namespace net { namespace detail {
       originating_peer->our_state = peer_connection::our_connection_state::connection_accepted;
       originating_peer->send_message(address_request_message());
       fc::time_point now = fc::time_point::now();
-      if (_is_firewalled == firewalled_state::unknown &&
+      // The IPv4 check needs a listener that takes IPv4 (0.0.0.0, [::] or an IPv4 address), and
+      // a connection over IPv4: the helper checks the address it sees us at, and over IPv6 the
+      // old message cannot carry it, so the answer would always be "unable to check" while the
+      // IPv6 check waits for the peer
+      const bool listening_on_ipv4 = !_actual_listening_endpoint.is_v6() ||
+                                     _actual_listening_endpoint.get_address().is_unspecified();
+      const fc::optional<fc::ip::any_endpoint> peer_endpoint = originating_peer->get_remote_endpoint();
+      const bool connected_over_ipv4 = peer_endpoint && peer_endpoint->is_v4();
+      if (listening_on_ipv4 && connected_over_ipv4 &&
+          _is_firewalled == firewalled_state::unknown &&
           _last_firewall_check_message_sent < now - fc::minutes(5) &&
           originating_peer->core_protocol_version >= 106)
       {
@@ -1617,6 +1896,27 @@ namespace graphene { namespace net { namespace detail {
 
         originating_peer->send_message(check_firewall_message());
         _last_firewall_check_message_sent = now;
+      }
+      else if (_is_firewalled_v6 == firewalled_state::unknown &&
+               _firewall_check_v6_time < now - fc::minutes(5) &&
+               originating_peer->supports_p2p_ipv6 && !originating_peer->firewall_check_state)
+      {
+        // whether our IPv6 endpoint can be reached: there is no NAT, but a router may drop
+        // inbound IPv6
+        const std::vector<fc::ip::any_endpoint>& endpoints = get_advertised_listen_endpoints();
+        auto ipv6 = std::find_if(endpoints.begin(), endpoints.end(), [](const fc::ip::any_endpoint& e) { return e.is_v6(); });
+        if (ipv6 != endpoints.end())
+        {
+          ilog("Asking peer ${peer} to check whether ${endpoint} can be reached",
+               ("peer", originating_peer->get_remote_endpoint())("endpoint", *ipv6));
+          originating_peer->firewall_check_state = new firewall_check_state_data;
+          originating_peer->firewall_check_state->v2 = true;
+          originating_peer->firewall_check_state->endpoint_to_test = *ipv6;
+          check_firewall_v2_message request;
+          request.endpoint_to_check = *ipv6;
+          originating_peer->send_message(request);
+          _firewall_check_v6_time = now;
+        }
       }
     }
 
@@ -1631,15 +1931,21 @@ namespace graphene { namespace net { namespace detail {
 
         if (connection_rejected_message_received.reason_code == rejection_reason_code::connected_to_self)
         {
-          _potential_peer_db.erase(originating_peer->get_socket().remote_endpoint());
+          _potential_peer_db.erase(originating_peer->get_socket().remote_any_endpoint());
           move_peer_to_closing_list(originating_peer->shared_from_this());
           originating_peer->close_connection();
+        }
+        else if (connection_rejected_message_received.reason_code == rejection_reason_code::already_connected)
+        {
+          // we are connected to that node at another address (IPv4 and IPv6, or from both
+          // sides at once): nothing is wrong with this address, it is not held back
+          dlog("peer ${peer} is already connected to us at another address", ("peer", originating_peer->get_remote_endpoint()));
         }
         else
         {
           // update our database to record that we were rejected so we won't try to connect again for a while
           // this only happens on connections we originate, so we should already know that peer is not firewalled
-          fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(originating_peer->get_socket().remote_endpoint());
+          fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(originating_peer->get_socket().remote_any_endpoint());
           if (updated_peer_record)
           {
             updated_peer_record->last_connection_disposition = last_connection_rejected;
@@ -1661,6 +1967,61 @@ namespace graphene { namespace net { namespace detail {
       VERIFY_CORRECT_THREAD();
       dlog("Received an address request message");
 
+      // A loopback endpoint (another node on the same machine) means nothing to a peer elsewhere
+      const fc::optional<fc::ip::any_endpoint> requester = originating_peer->get_remote_endpoint();
+      const bool requester_on_loopback = requester && requester->get_address().is_loopback();
+      auto useful_to_requester = [requester_on_loopback](const fc::ip::any_endpoint& e) {
+        return requester_on_loopback || !e.get_address().is_loopback();
+      };
+
+      if (originating_peer->supports_p2p_ipv6)
+      {
+        address_v2_message reply;
+        if (!_peer_advertising_disabled)
+          for (const peer_connection_ptr& active_peer : _active_connections)
+          {
+            // only endpoints a connection was made to: one we opened, or the listed endpoint of
+            // a peer that came from it, and the endpoints of its group that worked for us
+            fc::optional<fc::ip::any_endpoint> endpoint = active_peer->get_endpoint_for_connecting();
+            std::vector<fc::ip::any_endpoint> endpoints;
+            if (endpoint && (active_peer->direction == peer_connection_direction::outbound ||
+                             active_peer->is_firewalled == firewalled_state::not_firewalled))
+            {
+              endpoints.push_back(*endpoint);
+              fc::optional<potential_peer_record> record = _potential_peer_db.lookup_entry_for_endpoint(*endpoint);
+              if (record)
+              {
+                record->last_seen_time = fc::time_point::now();
+                _potential_peer_db.update_entry(*record);
+                for (const fc::ip::any_endpoint& alternate : record->alternate_endpoints)
+                {
+                  fc::optional<potential_peer_record> alternate_record = _potential_peer_db.lookup_entry_for_endpoint(alternate);
+                  if (alternate_record && (alternate_record->number_of_successful_connection_attempts > 0 ||
+                                           alternate_record->last_connection_disposition == last_connection_succeeded))
+                    endpoints.push_back(alternate);
+                }
+              }
+            }
+            endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(),
+                                           [&](const fc::ip::any_endpoint& e) { return !useful_to_requester(e); }),
+                            endpoints.end());
+            if (endpoints.empty())
+              continue;
+            std::stable_partition(endpoints.begin(), endpoints.end(),
+                                  [](const fc::ip::any_endpoint& e) { return e.is_v6(); });
+            address_v2_info info;
+            info.endpoints = endpoints;
+            info.last_seen_time = fc::time_point::now();
+            info.latency = active_peer->round_trip_delay;
+            info.node_id = active_peer->node_id;
+            info.direction = active_peer->direction;
+            info.firewalled = active_peer->is_firewalled;
+            reply.addresses.push_back(info);
+          }
+        originating_peer->send_message(reply);
+        return;
+      }
+
       address_message reply;
       if (!_peer_advertising_disabled)
       {
@@ -1674,7 +2035,21 @@ namespace graphene { namespace net { namespace detail {
             _potential_peer_db.update_entry(*updated_peer_record);
           }
 
-          reply.addresses.emplace_back(address_info(*active_peer->get_remote_endpoint(),
+          // address_info holds IPv4: a peer we are connected to over IPv6 goes there with the
+          // IPv4 endpoint it listed in its hello, or not at all (0.0.0.0:0 ended up in the
+          // peer database of old nodes)
+          fc::ip::any_endpoint endpoint = *active_peer->get_remote_endpoint();
+          if (endpoint.is_v6())
+          {
+            auto v4 = std::find_if(active_peer->listen_endpoints.begin(), active_peer->listen_endpoints.end(),
+                                   [](const fc::ip::any_endpoint& e) { return e.is_v4(); });
+            if (v4 == active_peer->listen_endpoints.end())
+              continue;
+            endpoint = *v4;
+          }
+          if (!useful_to_requester(endpoint))
+            continue;
+          reply.addresses.emplace_back(address_info(legacy_endpoint(endpoint),
                                                     fc::time_point::now(),
                                                     active_peer->round_trip_delay,
                                                     active_peer->node_id,
@@ -1699,7 +2074,53 @@ namespace graphene { namespace net { namespace detail {
       bool new_information_received = merge_address_info_with_potential_peer_database(updated_addresses);
       if (new_information_received)
         trigger_p2p_network_connect_loop();
+      on_addresses_received(originating_peer);
+    }
 
+    void node_impl::on_address_v2_message(peer_connection* originating_peer, const address_v2_message& address_v2_message_received)
+    {
+      VERIFY_CORRECT_THREAD();
+      dlog("Received an address_v2 message containing ${size} nodes", ("size", address_v2_message_received.addresses.size()));
+      bool new_information_received = false;
+      const fc::time_point_sec now(fc::time_point::now());
+      for (const address_v2_info& address : address_v2_message_received.addresses)
+      {
+        if (address.firewalled != firewalled_state::not_firewalled)
+          continue;
+        std::vector<fc::ip::any_endpoint> endpoints;
+        for (const fc::ip::any_endpoint& endpoint : address.endpoints)
+        {
+          if (endpoints.size() >= GRAPHENE_NET_MAX_LISTEN_ENDPOINTS)
+            break;
+          if (endpoint.port() != 0 && !endpoint.get_address().is_unspecified() && !endpoint.get_address().is_multicast() &&
+              endpoint != _actual_listening_endpoint &&
+              std::find(_extra_actual_listening_endpoints.begin(), _extra_actual_listening_endpoints.end(), endpoint) == _extra_actual_listening_endpoints.end() &&
+              std::find(_advertised_listen_endpoints.begin(), _advertised_listen_endpoints.end(), endpoint) == _advertised_listen_endpoints.end())
+            endpoints.push_back(endpoint);
+        }
+        for (const fc::ip::any_endpoint& endpoint : endpoints)
+        {
+          potential_peer_record record = _potential_peer_db.lookup_or_create_entry_for_endpoint(endpoint);
+          if (now > record.last_seen_time)
+            new_information_received = true;
+          record.last_seen_time = now;
+          // a group from another node only orders the attempts; the hello of the node itself
+          // replaces it
+          if (record.alternate_endpoints.empty() && endpoints.size() > 1)
+            for (const fc::ip::any_endpoint& other : endpoints)
+              if (other != endpoint)
+                record.alternate_endpoints.push_back(other);
+          _potential_peer_db.update_entry(record);
+        }
+      }
+      if (new_information_received)
+        trigger_p2p_network_connect_loop();
+      on_addresses_received(originating_peer);
+    }
+
+    void node_impl::on_addresses_received(peer_connection* originating_peer)
+    {
+      VERIFY_CORRECT_THREAD();
       if (_handshaking_connections.find(originating_peer->shared_from_this()) != _handshaking_connections.end())
       {
         // if we were handshaking, we need to continue with the next step in handshaking (which is either
@@ -1710,7 +2131,7 @@ namespace graphene { namespace net { namespace detail {
           disconnect_from_peer(originating_peer, "I rejected your connection request (hello message) so I'm disconnecting");
         else
         {
-          fc::optional<fc::ip::endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
+          fc::optional<fc::ip::any_endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
           if (inbound_endpoint)
           {
             // mark the connection as successful in the database
@@ -1718,6 +2139,7 @@ namespace graphene { namespace net { namespace detail {
             if (updated_peer_record)
             {
               updated_peer_record->last_connection_disposition = last_connection_succeeded;
+              updated_peer_record->number_of_failed_connection_attempts = 0;
               _potential_peer_db.update_entry(*updated_peer_record);
             }
           }
@@ -1831,12 +2253,13 @@ namespace graphene { namespace net { namespace detail {
         // handshaking is done, move the connection to fully active status and start synchronizing
         dlog("peer ${endpoint} which was handshaking with us has started synchronizing with us, start syncing with it",
              ("endpoint", originating_peer->get_remote_endpoint()));
-        fc::optional<fc::ip::endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
+        fc::optional<fc::ip::any_endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
         if (inbound_endpoint)
         {
           // mark the connection as successful in the database
           potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*inbound_endpoint);
           updated_peer_record.last_connection_disposition = last_connection_succeeded;
+          updated_peer_record.number_of_failed_connection_attempts = 0;
           _potential_peer_db.update_entry(updated_peer_record);
         }
 
@@ -2460,7 +2883,7 @@ namespace graphene { namespace net { namespace detail {
 
       // if we closed the connection (due to timeout or handshake failure), we should have recorded an
       // error message to store in the peer database when we closed the connection
-      fc::optional<fc::ip::endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
+      fc::optional<fc::ip::any_endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
       if (originating_peer->connection_closed_error && inbound_endpoint)
       {
         fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*inbound_endpoint);
@@ -3140,64 +3563,126 @@ namespace graphene { namespace net { namespace detail {
                                            (current_time_reply_message_received.reply_transmitted_time - current_time_reply_message_received.request_received_time);
     }
 
+    void node_impl::send_firewall_check_reply(peer_connection* peer, const node_id_t& node_id,
+                                              const fc::ip::any_endpoint& endpoint, firewall_check_result result, bool v2)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (v2)
+      {
+        check_firewall_v2_reply_message reply;
+        reply.node_id = node_id;
+        reply.endpoint_checked = endpoint;
+        reply.result = result;
+        peer->send_message(reply);
+      }
+      else
+      {
+        check_firewall_reply_message reply;
+        reply.node_id = node_id;
+        reply.endpoint_checked = legacy_endpoint(endpoint);
+        reply.result = result;
+        peer->send_message(reply);
+      }
+    }
+
     void node_impl::forward_firewall_check_to_next_available_peer(firewall_check_state_data* firewall_check_state)
     {
       for (const peer_connection_ptr& peer : _active_connections)
       {
-        if (firewall_check_state->expected_node_id != peer->node_id && // it's not the node who is asking us to test
-            !peer->firewall_check_state && // the peer isn't already performing a check for another node
-            firewall_check_state->nodes_already_tested.find(peer->node_id) == firewall_check_state->nodes_already_tested.end() &&
-            peer->core_protocol_version >= 106)
+        if (firewall_check_state->expected_node_id == peer->node_id || // it's the node who is asking us to test
+            peer->firewall_check_state || // the peer is already performing a check for another node
+            firewall_check_state->nodes_already_tested.find(peer->node_id) != firewall_check_state->nodes_already_tested.end())
+          continue;
+        // check_firewall_message holds an IPv4 endpoint: an IPv6 one never goes there (it would
+        // reach the helper as 0.0.0.0, and on Linux a connection to 0.0.0.0 goes to the helper
+        // itself); check_firewall_v2_message goes to nodes that announced it
+        if (firewall_check_state->v2 ? !peer->supports_p2p_ipv6 :
+                                       (peer->core_protocol_version < 106 || firewall_check_state->endpoint_to_test.is_v6()))
+          continue;
+        wlog("forwarding firewall check for node ${to_check} to peer ${checker}",
+             ("to_check", firewall_check_state->endpoint_to_test)
+             ("checker", peer->get_remote_endpoint()));
+        firewall_check_state->nodes_already_tested.insert(peer->node_id);
+        peer->firewall_check_state = firewall_check_state;
+        if (firewall_check_state->v2)
         {
-          wlog("forwarding firewall check for node ${to_check} to peer ${checker}",
-               ("to_check", firewall_check_state->endpoint_to_test)
-               ("checker", peer->get_remote_endpoint()));
-          firewall_check_state->nodes_already_tested.insert(peer->node_id);
-          peer->firewall_check_state = firewall_check_state;
-          check_firewall_message check_request;
+          check_firewall_v2_message check_request;
           check_request.endpoint_to_check = firewall_check_state->endpoint_to_test;
           check_request.node_id = firewall_check_state->expected_node_id;
           peer->send_message(check_request);
-          return;
         }
+        else
+        {
+          check_firewall_message check_request;
+          check_request.endpoint_to_check = legacy_endpoint(firewall_check_state->endpoint_to_test);
+          check_request.node_id = firewall_check_state->expected_node_id;
+          peer->send_message(check_request);
+        }
+        return;
       }
       wlog("Unable to forward firewall check for node ${to_check} to any other peers, returning 'unable'",
            ("to_check", firewall_check_state->endpoint_to_test));
 
       peer_connection_ptr originating_peer = get_peer_by_node_id(firewall_check_state->expected_node_id);
       if (originating_peer)
-      {
-        check_firewall_reply_message reply;
-        reply.node_id = firewall_check_state->expected_node_id;
-        reply.endpoint_checked = firewall_check_state->endpoint_to_test;
-        reply.result = firewall_check_result::unable_to_check;
-        originating_peer->send_message(reply);
-      }
+        send_firewall_check_reply(originating_peer.get(), firewall_check_state->expected_node_id,
+                                  firewall_check_state->endpoint_to_test, firewall_check_result::unable_to_check,
+                                  firewall_check_state->v2);
       delete firewall_check_state;
     }
 
     void node_impl::on_check_firewall_message(peer_connection* originating_peer,
                                               const check_firewall_message& check_firewall_message_received)
     {
+      handle_check_firewall(originating_peer, check_firewall_message_received.node_id,
+                            fc::ip::any_endpoint(check_firewall_message_received.endpoint_to_check), false);
+    }
+
+    void node_impl::on_check_firewall_v2_message(peer_connection* originating_peer,
+                                                 const check_firewall_v2_message& check_firewall_message_received)
+    {
+      handle_check_firewall(originating_peer, check_firewall_message_received.node_id,
+                            check_firewall_message_received.endpoint_to_check, true);
+    }
+
+    void node_impl::handle_check_firewall(peer_connection* originating_peer, const node_id_t& node_id,
+                                          const fc::ip::any_endpoint& endpoint_to_check, bool v2)
+    {
       VERIFY_CORRECT_THREAD();
 
-      if (check_firewall_message_received.node_id == node_id_t() &&
-          check_firewall_message_received.endpoint_to_check == fc::ip::endpoint())
+      if (node_id == node_id_t() && (v2 || endpoint_to_check == fc::ip::any_endpoint()))
       {
         // originating_peer is asking us to test whether it is firewalled
         // we're not going to try to connect back to the originating peer directly,
         // instead, we're going to coordinate requests by asking some of our peers
         // to try to connect to the originating peer, and relay the results back
         wlog("Peer ${peer} wants us to check whether it is firewalled", ("peer", originating_peer->get_remote_endpoint()));
+        fc::ip::any_endpoint endpoint;
+        if (v2)
+        {
+          // the endpoint to check: one the peer listed in its hello, so that it cannot have
+          // other nodes connect to an address that is not its own
+          if (std::find(originating_peer->listen_endpoints.begin(), originating_peer->listen_endpoints.end(),
+                        endpoint_to_check) == originating_peer->listen_endpoints.end())
+          {
+            send_firewall_check_reply(originating_peer, node_id, endpoint_to_check, firewall_check_result::unable_to_check, true);
+            return;
+          }
+          endpoint = endpoint_to_check;
+        }
+        else
+        {
+          // if they are using the same inbound and outbound port, try connecting to their outbound endpoint.
+          // if they are using a different inbound port, use their outbound address but the inbound port they reported
+          endpoint = originating_peer->get_socket().remote_any_endpoint();
+          if (originating_peer->inbound_port != originating_peer->outbound_port)
+            endpoint = fc::ip::any_endpoint(endpoint.get_address(), originating_peer->inbound_port);
+        }
         firewall_check_state_data* firewall_check_state = new firewall_check_state_data;
-        // if they are using the same inbound and outbound port, try connecting to their outbound endpoint.
-        // if they are using a different inbound port, use their outbound address but the inbound port they reported
-        fc::ip::endpoint endpoint_to_check = originating_peer->get_socket().remote_endpoint();
-        if (originating_peer->inbound_port != originating_peer->outbound_port)
-          endpoint_to_check = fc::ip::endpoint(endpoint_to_check.get_address(), originating_peer->inbound_port);
-        firewall_check_state->endpoint_to_test = endpoint_to_check;
+        firewall_check_state->endpoint_to_test = endpoint;
         firewall_check_state->expected_node_id = originating_peer->node_id;
         firewall_check_state->requesting_peer = originating_peer->node_id;
+        firewall_check_state->v2 = v2;
 
         forward_firewall_check_to_next_available_peer(firewall_check_state);
       }
@@ -3205,14 +3690,14 @@ namespace graphene { namespace net { namespace detail {
       {
         // we're being asked to check another node
         // first, find out if we're currently connected to that node.  If we are, we
-        // can't perform the test
-        if (is_already_connected_to_id(check_firewall_message_received.node_id) ||
-            is_connection_to_endpoint_in_progress(check_firewall_message_received.endpoint_to_check))
+        // can't perform the test. 0.0.0.0 is what an IPv6 endpoint becomes in the old message;
+        // a connection to it would go to this node itself. An IPv6 endpoint needs our IPv6.
+        if (is_already_connected_to_id(node_id) ||
+            is_connection_to_endpoint_in_progress(endpoint_to_check) ||
+            endpoint_to_check.get_address().is_unspecified() ||
+            (endpoint_to_check.is_v6() && !is_ipv6_usable_for(endpoint_to_check)))
         {
-          check_firewall_reply_message reply;
-          reply.node_id = check_firewall_message_received.node_id;
-          reply.endpoint_checked = check_firewall_message_received.endpoint_to_check;
-          reply.result = firewall_check_result::unable_to_check;
+          send_firewall_check_reply(originating_peer, node_id, endpoint_to_check, firewall_check_result::unable_to_check, v2);
         }
         else
         {
@@ -3220,10 +3705,11 @@ namespace graphene { namespace net { namespace detail {
           // to test.
           peer_connection_ptr peer_for_testing(peer_connection::make_shared(this));
           peer_for_testing->firewall_check_state = new firewall_check_state_data;
-          peer_for_testing->firewall_check_state->endpoint_to_test = check_firewall_message_received.endpoint_to_check;
-          peer_for_testing->firewall_check_state->expected_node_id = check_firewall_message_received.node_id;
+          peer_for_testing->firewall_check_state->endpoint_to_test = endpoint_to_check;
+          peer_for_testing->firewall_check_state->expected_node_id = node_id;
           peer_for_testing->firewall_check_state->requesting_peer = originating_peer->node_id;
-          peer_for_testing->set_remote_endpoint(check_firewall_message_received.endpoint_to_check);
+          peer_for_testing->firewall_check_state->v2 = v2;
+          peer_for_testing->set_remote_endpoint(endpoint_to_check);
           initiate_connect_to(peer_for_testing);
         }
       }
@@ -3231,6 +3717,23 @@ namespace graphene { namespace net { namespace detail {
 
     void node_impl::on_check_firewall_reply_message(peer_connection* originating_peer,
                                                     const check_firewall_reply_message& check_firewall_reply_message_received)
+    {
+      handle_check_firewall_reply(originating_peer, check_firewall_reply_message_received.node_id,
+                                  fc::ip::any_endpoint(check_firewall_reply_message_received.endpoint_checked),
+                                  check_firewall_reply_message_received.result, false);
+    }
+
+    void node_impl::on_check_firewall_v2_reply_message(peer_connection* originating_peer,
+                                                       const check_firewall_v2_reply_message& check_firewall_reply_message_received)
+    {
+      handle_check_firewall_reply(originating_peer, check_firewall_reply_message_received.node_id,
+                                  check_firewall_reply_message_received.endpoint_checked,
+                                  check_firewall_reply_message_received.result, true);
+    }
+
+    void node_impl::handle_check_firewall_reply(peer_connection* originating_peer, const node_id_t& node_id,
+                                                const fc::ip::any_endpoint& endpoint_checked,
+                                                firewall_check_result result, bool v2)
     {
       VERIFY_CORRECT_THREAD();
 
@@ -3243,33 +3746,36 @@ namespace graphene { namespace net { namespace detail {
         // we'll try another peer.
         wlog("Peer ${reporter} reports firewall check status ${status} for ${peer}",
              ("reporter", originating_peer->get_remote_endpoint())
-             ("status", check_firewall_reply_message_received.result)
-             ("peer", check_firewall_reply_message_received.endpoint_checked));
+             ("status", result)
+             ("peer", endpoint_checked));
 
-        if (check_firewall_reply_message_received.result == firewall_check_result::unable_to_connect ||
-            check_firewall_reply_message_received.result == firewall_check_result::connection_successful)
+        if (result == firewall_check_result::unable_to_connect ||
+            result == firewall_check_result::connection_successful)
         {
           peer_connection_ptr original_peer = get_peer_by_node_id(originating_peer->firewall_check_state->requesting_peer);
           if (original_peer)
           {
-            if (check_firewall_reply_message_received.result == firewall_check_result::connection_successful)
+            if (result == firewall_check_result::connection_successful)
             {
-              // if we previously thought this peer was firewalled, mark them as not firewalled
-              if (original_peer->is_firewalled != firewalled_state::not_firewalled)
+              // the endpoint can be reached: into our database. For the old check, if we thought
+              // the peer was firewalled, mark it as not firewalled
+              fc::optional<fc::ip::any_endpoint> reachable_endpoint;
+              if (v2)
+                reachable_endpoint = endpoint_checked;
+              else if (original_peer->is_firewalled != firewalled_state::not_firewalled)
               {
-
                 original_peer->is_firewalled = firewalled_state::not_firewalled;
-                // there should be no old entry if we thought they were firewalled, so just create a new one
-                fc::optional<fc::ip::endpoint> inbound_endpoint = originating_peer->get_endpoint_for_connecting();
-                if (inbound_endpoint)
-                {
-                  potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*inbound_endpoint);
-                  updated_peer_record.last_seen_time = fc::time_point::now();
-                  _potential_peer_db.update_entry(updated_peer_record);
-                }
+                // the endpoint of the checked peer (this was the endpoint of the helper)
+                reachable_endpoint = original_peer->get_endpoint_for_connecting();
+              }
+              if (reachable_endpoint)
+              {
+                potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*reachable_endpoint);
+                updated_peer_record.last_seen_time = fc::time_point::now();
+                _potential_peer_db.update_entry(updated_peer_record);
               }
             }
-            original_peer->send_message(check_firewall_reply_message_received);
+            send_firewall_check_reply(original_peer.get(), node_id, endpoint_checked, result, v2);
           }
           delete originating_peer->firewall_check_state;
           originating_peer->firewall_check_state = nullptr;
@@ -3286,17 +3792,33 @@ namespace graphene { namespace net { namespace detail {
       {
         // this is a reply to a firewall check we initiated.
         wlog("Firewall check we initiated has returned with result: ${result}, endpoint = ${endpoint}",
-             ("result", check_firewall_reply_message_received.result)
-             ("endpoint", check_firewall_reply_message_received.endpoint_checked));
-        if (check_firewall_reply_message_received.result == firewall_check_result::connection_successful)
+             ("result", result)
+             ("endpoint", endpoint_checked));
+        if (v2)
+        {
+          if (result == firewall_check_result::connection_successful)
+            _is_firewalled_v6 = firewalled_state::not_firewalled;
+          else if (result == firewall_check_result::unable_to_connect)
+          {
+            _is_firewalled_v6 = firewalled_state::firewalled;
+            wlog("our IPv6 endpoint ${endpoint} cannot be reached from outside; not advertising it. "
+                 "Allow inbound connections to port ${port} in the router or firewall",
+                 ("endpoint", endpoint_checked)("port", endpoint_checked.port()));
+          }
+          _firewall_check_v6_time = fc::time_point::now();
+          _advertised_listen_endpoints_time = fc::time_point();
+        }
+        else if (result == firewall_check_result::connection_successful)
         {
           _is_firewalled = firewalled_state::not_firewalled;
-          _publicly_visible_listening_endpoint = check_firewall_reply_message_received.endpoint_checked;
+          _publicly_visible_listening_endpoint = endpoint_checked;
+          _advertised_listen_endpoints_time = fc::time_point(); // advertise the new endpoint
         }
-        else if (check_firewall_reply_message_received.result == firewall_check_result::unable_to_connect)
+        else if (result == firewall_check_result::unable_to_connect)
         {
           _is_firewalled = firewalled_state::firewalled;
-          _publicly_visible_listening_endpoint = fc::optional<fc::ip::endpoint>();
+          _publicly_visible_listening_endpoint = fc::optional<fc::ip::any_endpoint>();
+          _advertised_listen_endpoints_time = fc::time_point();
         }
         delete originating_peer->firewall_check_state;
         originating_peer->firewall_check_state = nullptr;
@@ -3305,7 +3827,6 @@ namespace graphene { namespace net { namespace detail {
       {
         wlog("Received a firewall check reply to a request I never sent");
       }
-
     }
 
     void node_impl::on_get_current_connections_request_message(peer_connection* originating_peer,
@@ -3340,7 +3861,7 @@ namespace graphene { namespace net { namespace detail {
         current_connection_data data_for_this_peer;
         data_for_this_peer.connection_duration = now.sec_since_epoch() - peer->connection_initiation_time.sec_since_epoch();
         if (peer->get_remote_endpoint()) // should always be set for anyone we're actively connected to
-          data_for_this_peer.remote_endpoint = *peer->get_remote_endpoint();
+          data_for_this_peer.remote_endpoint = legacy_endpoint(*peer->get_remote_endpoint());
         data_for_this_peer.clock_offset = peer->clock_offset;
         data_for_this_peer.round_trip_delay = peer->round_trip_delay;
         data_for_this_peer.node_id = peer->node_id;
@@ -3512,7 +4033,12 @@ namespace graphene { namespace net { namespace detail {
         wlog( "Exception thrown while closing P2P peer database, ignoring" );
       }
 
-      // First, stop accepting incoming network connections
+      // First, stop accepting incoming network connections. The accept loops are canceled
+      // before their servers are closed: a loop that finds its server closed while not yet
+      // canceled retries accept() at once, which fails at once, and never yields again.
+      _accept_loop_complete.cancel("node_impl::close()");
+      for (const fc::future<void>& loop : _extra_accept_loops)
+        loop.cancel("node_impl::close()");
       try
       {
         _tcp_server.close();
@@ -3525,6 +4051,29 @@ namespace graphene { namespace net { namespace detail {
       catch (...)
       {
         wlog( "Exception thrown while closing P2P TCP server, ignoring" );
+      }
+
+      for (const std::shared_ptr<fc::tcp_server>& server : _extra_tcp_servers)
+      {
+        try
+        {
+          server->close();
+        }
+        catch (...)
+        {
+          wlog( "Exception thrown while closing a P2P TCP server, ignoring" );
+        }
+      }
+      for (fc::future<void>& loop : _extra_accept_loops)
+      {
+        try
+        {
+          loop.cancel_and_wait("node_impl::close()");
+        }
+        catch (...)
+        {
+          wlog( "Exception thrown while terminating a P2P accept loop, ignoring" );
+        }
       }
 
       try
@@ -3791,21 +4340,42 @@ namespace graphene { namespace net { namespace detail {
     void node_impl::accept_connection_task( peer_connection_ptr new_peer )
     {
       VERIFY_CORRECT_THREAD();
+      new_peer->set_tls( _tls_context, false );
       new_peer->accept_connection(); // this blocks until the secure connection is fully negotiated
+      // a peer reaching us over IPv6 shows that our IPv6 works; from the internet (a public
+      // address), also that our IPv6 endpoint can be reached: no firewall check needed, and an
+      // endpoint a check found unreachable earlier is advertised again
+      fc::optional<fc::ip::any_endpoint> remote_endpoint = new_peer->get_remote_endpoint();
+      if (remote_endpoint && remote_endpoint->is_v6())
+      {
+        note_connection_result(*remote_endpoint, true);
+        if (remote_endpoint->get_address().is_public() && _is_firewalled_v6 != firewalled_state::not_firewalled)
+        {
+          ilog("peer ${peer} connected to us over IPv6: our IPv6 endpoint can be reached", ("peer", *remote_endpoint));
+          _is_firewalled_v6 = firewalled_state::not_firewalled;
+          _firewall_check_v6_time = fc::time_point::now();
+          _advertised_listen_endpoints_time = fc::time_point();
+        }
+      }
       send_hello_message(new_peer);
     }
 
     void node_impl::accept_loop()
     {
+      accept_loop(_tcp_server, [this]() { return _accept_loop_complete.canceled(); });
+    }
+
+    void node_impl::accept_loop(fc::tcp_server& server, const std::function<bool()>& canceled)
+    {
       VERIFY_CORRECT_THREAD();
-      while ( !_accept_loop_complete.canceled() )
+      while ( !canceled() )
       {
         peer_connection_ptr new_peer(peer_connection::make_shared(this));
 
         try
         {
-          _tcp_server.accept( new_peer->get_socket() );
-          ilog( "accepted inbound connection from ${remote_endpoint}", ("remote_endpoint", new_peer->get_socket().remote_endpoint() ) );
+          server.accept( new_peer->get_socket() );
+          ilog( "accepted inbound connection from ${remote_endpoint}", ("remote_endpoint", new_peer->get_socket().remote_any_endpoint() ) );
           if (_node_is_shutting_down)
             return;
           new_peer->connection_initiation_time = fc::time_point::now();
@@ -3846,7 +4416,7 @@ namespace graphene { namespace net { namespace detail {
       // if we know that we're behind a NAT that will allow incoming connections because our firewall
       // detection figured it out, send those values instead.
 
-      fc::ip::endpoint local_endpoint(peer->get_socket().local_endpoint());
+      fc::ip::any_endpoint local_endpoint(peer->get_socket().local_any_endpoint());
       uint16_t listening_port = _node_configuration.accept_incoming_connections ? _actual_listening_endpoint.port() : 0;
 
       if (_is_firewalled == firewalled_state::not_firewalled &&
@@ -3858,7 +4428,7 @@ namespace graphene { namespace net { namespace detail {
 
       hello_message hello(_user_agent_string,
                           core_protocol_version,
-                          local_endpoint.get_address(),
+                          legacy_address(local_endpoint.get_address()),
                           listening_port,
                           local_endpoint.port(),
                           _node_public_key,
@@ -3870,7 +4440,7 @@ namespace graphene { namespace net { namespace detail {
     }
 
     void node_impl::connect_to_task(peer_connection_ptr new_peer,
-                                    const fc::ip::endpoint& remote_endpoint)
+                                    const fc::ip::any_endpoint& remote_endpoint)
     {
       VERIFY_CORRECT_THREAD();
 
@@ -3890,17 +4460,38 @@ namespace graphene { namespace net { namespace detail {
 
       fc::oexception connect_failed_exception;
 
+      if (_tls_context)
+      {
+        // TLS unless the peer is known to be an old node; with "always", TLS only
+        fc::optional<potential_peer_record> peer_record = _potential_peer_db.lookup_entry_for_endpoint(remote_endpoint);
+        bool outbound_tls = _tls_context->mode() == p2p_tls_mode::always ||
+                            !peer_record || peer_record->transport != transport_plain;
+        std::string server_name = peer_record && peer_record->tls_server_name ? *peer_record->tls_server_name : std::string();
+        new_peer->set_tls(_tls_context, outbound_tls, server_name);
+      }
+      else
+        new_peer->set_tls(nullptr, false);
+
       try
       {
-        new_peer->connect_to(remote_endpoint, _actual_listening_endpoint);  // blocks until the connection is established and secure connection is negotiated
+        // the outbound connection goes out from the listening port, so that the peer can
+        // see whether we accept connections; the local address must be of the family of the
+        // remote one, and a listener on [::] serves IPv4 too
+        new_peer->connect_to(remote_endpoint, local_endpoint_for(remote_endpoint));  // blocks until the connection is established and secure connection is negotiated
 
         // we connected to the peer.  guess they're not firewalled....
         new_peer->is_firewalled = firewalled_state::not_firewalled;
+        if (!new_peer->performing_firewall_check())
+          note_connection_result(remote_endpoint, true);
 
         // connection succeeded, we've started handshaking.  record that in our database
         potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
         updated_peer_record.last_connection_disposition = last_connection_handshaking_failed;
         updated_peer_record.number_of_successful_connection_attempts++;
+        if (new_peer->is_tls())
+          updated_peer_record.transport = transport_tls;
+        else if (new_peer->tls_fell_back_to_plain)
+          updated_peer_record.transport = transport_plain;
         updated_peer_record.last_seen_time = fc::time_point::now();
         _potential_peer_db.update_entry(updated_peer_record);
       }
@@ -3911,6 +4502,7 @@ namespace graphene { namespace net { namespace detail {
 
       if (connect_failed_exception && !new_peer->performing_firewall_check())
       {
+        note_connection_result(remote_endpoint, false);
         // connection failed.  record that in our database
         potential_peer_record updated_peer_record = _potential_peer_db.lookup_or_create_entry_for_endpoint(remote_endpoint);
         updated_peer_record.last_connection_disposition = last_connection_failed;
@@ -3929,10 +4521,7 @@ namespace graphene { namespace net { namespace detail {
         peer_connection_ptr requesting_peer = get_peer_by_node_id(new_peer->firewall_check_state->requesting_peer);
         if (requesting_peer)
         {
-          check_firewall_reply_message reply;
-          reply.endpoint_checked = new_peer->firewall_check_state->endpoint_to_test;
-          reply.node_id = new_peer->firewall_check_state->expected_node_id;
-          reply.result = connect_failed_exception ?
+          const firewall_check_result result = connect_failed_exception ?
                            firewall_check_result::unable_to_connect :
                            firewall_check_result::connection_successful;
           wlog("firewall check of ${peer_checked} ${success_or_failure}, sending reply to ${requester}",
@@ -3940,7 +4529,9 @@ namespace graphene { namespace net { namespace detail {
                 ("success_or_failure", connect_failed_exception ? "failed" : "succeeded" )
                 ("requester", requesting_peer->get_remote_endpoint()));
 
-          requesting_peer->send_message(reply);
+          send_firewall_check_reply(requesting_peer.get(), new_peer->firewall_check_state->expected_node_id,
+                                    new_peer->firewall_check_state->endpoint_to_test, result,
+                                    new_peer->firewall_check_state->v2);
         }
       }
 
@@ -3965,7 +4556,7 @@ namespace graphene { namespace net { namespace detail {
       else
       {
         // connection was successful and we want to stay connected
-        fc::ip::endpoint local_endpoint = new_peer->get_local_endpoint();
+        fc::ip::any_endpoint local_endpoint = new_peer->get_local_endpoint();
         new_peer->inbound_address = local_endpoint.get_address();
         new_peer->inbound_port = _node_configuration.accept_incoming_connections ? _actual_listening_endpoint.port() : 0;
         new_peer->outbound_port = local_endpoint.port();
@@ -4072,7 +4663,7 @@ namespace graphene { namespace net { namespace detail {
 
       assert(_node_public_key != fc::ecc::public_key_data());
 
-      fc::ip::endpoint listen_endpoint = _node_configuration.listen_endpoint;
+      fc::ip::any_endpoint listen_endpoint = _node_configuration.listen_endpoint;
       if( listen_endpoint.port() != 0 )
       {
         // if the user specified a port, we only want to bind to it if it's not already
@@ -4090,10 +4681,7 @@ namespace graphene { namespace net { namespace detail {
           try
           {
             fc::tcp_server temporary_server;
-            if( listen_endpoint.get_address() != fc::ip::address() )
-              temporary_server.listen( listen_endpoint );
-            else
-              temporary_server.listen( listen_endpoint.port() );
+            listen_on( temporary_server, listen_endpoint, false );
             break;
           }
           catch ( const fc::exception&)
@@ -4139,14 +4727,23 @@ namespace graphene { namespace net { namespace detail {
         // (it may not be due to ip address, but we'll detect that in the next step)
       }
 
-      _tcp_server.set_reuse_address();
       try
       {
-        if( listen_endpoint.get_address() != fc::ip::address() )
-          _tcp_server.listen( listen_endpoint );
-        else
-          _tcp_server.listen( listen_endpoint.port() );
-        _actual_listening_endpoint = _tcp_server.get_local_endpoint();
+        listen_on( _tcp_server, listen_endpoint, true );
+        _actual_listening_endpoint = _tcp_server.get_local_any_endpoint();
+        for (const fc::ip::any_endpoint& extra : _extra_listen_endpoints)
+        {
+          auto server = std::make_shared<fc::tcp_server>();
+          listen_on( *server, extra, true );
+          _extra_tcp_servers.push_back(server);
+          _extra_actual_listening_endpoints.push_back(server->get_local_any_endpoint());
+          ilog( "also listening for connections on endpoint ${endpoint}", ("endpoint", _extra_actual_listening_endpoints.back()) );
+        }
+        if (!is_ipv6_usable())
+          ilog( "IPv6: no global IPv6 address, IPv4 only${hint}",
+                ("hint", fc::exists("/.dockerenv") ?
+                         std::string(". In Docker the container needs the host network (--network host) or a network with IPv6") :
+                         std::string()) );
         ilog( "listening for connections on endpoint ${endpoint} (our first choice)",
               ( "endpoint", _actual_listening_endpoint ) );
       }
@@ -4171,7 +4768,13 @@ namespace graphene { namespace net { namespace detail {
              !_bandwidth_monitor_loop_done.valid() &&
              !_dump_node_status_task_done.valid());
       if (_node_configuration.accept_incoming_connections)
+      {
         _accept_loop_complete = fc::async( [=](){ accept_loop(); }, "accept_loop");
+        for (size_t i = 0; i < _extra_tcp_servers.size(); ++i)
+          _extra_accept_loops.push_back( fc::async( [this, i]() {
+            accept_loop(*_extra_tcp_servers[i], [this, i]() { return _extra_accept_loops[i].canceled(); });
+          }, "accept_loop" ) );
+      }
       _p2p_network_connect_loop_done = fc::async( [=]() { p2p_network_connect_loop(); }, "p2p_network_connect_loop" );
       _fetch_sync_items_loop_done = fc::async( [=]() { fetch_sync_items_loop(); }, "fetch_sync_items_loop" );
       _fetch_item_loop_done = fc::async( [=]() { fetch_items_loop(); }, "fetch_items_loop" );
@@ -4182,7 +4785,7 @@ namespace graphene { namespace net { namespace detail {
       _dump_node_status_task_done = fc::async([=](){ dump_node_status_task(); }, "dump_node_status_task");
     }
 
-    void node_impl::add_node(const fc::ip::endpoint& ep)
+    void node_impl::add_node(const fc::ip::any_endpoint& ep)
     {
       VERIFY_CORRECT_THREAD();
       // if we're connecting to them, we believe they're not firewalled
@@ -4197,9 +4800,27 @@ namespace graphene { namespace net { namespace detail {
       trigger_p2p_network_connect_loop();
     }
 
+    void node_impl::set_p2p_tls_options( const p2p_tls_options& options )
+    {
+      VERIFY_CORRECT_THREAD();
+      _tls_context = options.mode == p2p_tls_mode::off ? nullptr : std::make_shared<const tls_context>(options);
+      ilog( "P2P TLS: ${mode}", ("mode", to_string(options.mode)) );
+    }
+
+    void node_impl::set_peer_transport( const fc::ip::any_endpoint& ep, bool tls, const fc::optional<std::string>& server_name )
+    {
+      VERIFY_CORRECT_THREAD();
+      potential_peer_record record = _potential_peer_db.lookup_or_create_entry_for_endpoint(ep);
+      if (tls)
+        record.transport = transport_tls;
+      if (server_name)
+        record.tls_server_name = server_name;
+      _potential_peer_db.update_entry(record);
+    }
+
     void node_impl::initiate_connect_to(const peer_connection_ptr& new_peer)
     {
-      new_peer->get_socket().open();
+      new_peer->get_socket().open_for(*new_peer->get_remote_endpoint());
       new_peer->get_socket().set_reuse_address();
       new_peer->connection_initiation_time = fc::time_point::now();
       _handshaking_connections.insert(new_peer);
@@ -4218,7 +4839,7 @@ namespace graphene { namespace net { namespace detail {
       }, "connect_to_task");
     }
 
-    void node_impl::connect_to_endpoint(const fc::ip::endpoint& remote_endpoint)
+    void node_impl::connect_to_endpoint(const fc::ip::any_endpoint& remote_endpoint)
     {
       VERIFY_CORRECT_THREAD();
       if (is_connection_to_endpoint_in_progress(remote_endpoint))
@@ -4231,25 +4852,189 @@ namespace graphene { namespace net { namespace detail {
       initiate_connect_to(new_peer);
     }
 
-    peer_connection_ptr node_impl::get_connection_to_endpoint( const fc::ip::endpoint& remote_endpoint )
+    bool node_impl::is_ipv6_usable()
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      if (now - _ipv6_address_checked >= fc::seconds(GRAPHENE_NET_IPV6_ADDRESS_CHECK_SECONDS))
+      {
+        _ipv6_address_checked = now;
+        fc::optional<fc::ip::any_address> v6 = fc::local_address_towards(route_probe_v6);
+        const bool ipv6_address = v6 && v6->is_v6() && v6->is_public();
+        if (ipv6_address != _ipv6_address)
+        {
+          ilog("IPv6 ${state}", ("state", ipv6_address ? "available: " + v6->to_string() :
+                                                         std::string("unavailable: no global IPv6 address")));
+          // a new network (another Wi-Fi, IPv6 turned on): forget the failures of the old one
+          _ipv6_disabled_until = fc::time_point();
+          _ipv6_failed_endpoints.clear();
+          _is_firewalled_v6 = firewalled_state::unknown;
+          _advertised_listen_endpoints_time = fc::time_point();
+        }
+        _ipv6_address = ipv6_address;
+      }
+      return _ipv6_address && now >= _ipv6_disabled_until;
+    }
+
+    bool node_impl::is_ipv6_usable_for(const fc::ip::any_endpoint& endpoint)
+    {
+      VERIFY_CORRECT_THREAD();
+      if (endpoint.get_address().is_public())
+        return is_ipv6_usable();
+      // a local network or this machine: no global address needed, a route is enough
+      return fc::local_address_towards(endpoint.get_address()).valid();
+    }
+
+    void node_impl::note_connection_result(const fc::ip::any_endpoint& remote_endpoint, bool success)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      if (remote_endpoint.is_v4())
+      {
+        if (success)
+          _last_ipv4_success = now;
+        return;
+      }
+      // only connections over the internet tell whether our global IPv6 works
+      if (!remote_endpoint.get_address().is_public())
+        return;
+      if (success)
+      {
+        if (now < _ipv6_disabled_until)
+          ilog("IPv6 works again (${peer})", ("peer", remote_endpoint));
+        _ipv6_failed_endpoints.clear();
+        _ipv6_disabled_until = fc::time_point();
+        return;
+      }
+      // A peer can be down; several in a row, with IPv4 working, means our IPv6 is broken
+      // (an address but no route, a router that drops it). The set is kept after the pause, so
+      // that one more failure then starts the next pause.
+      _ipv6_failed_endpoints.insert(remote_endpoint);
+      if (_ipv6_failed_endpoints.size() >= GRAPHENE_NET_IPV6_FAILURES_TO_DISABLE &&
+          _last_ipv4_success != fc::time_point() &&
+          now - _last_ipv4_success < fc::seconds(GRAPHENE_NET_IPV6_RETRY_SECONDS))
+      {
+        if (now >= _ipv6_disabled_until)
+          wlog("connections over IPv6 failed to ${count} peers while IPv4 works, not using IPv6 for ${seconds} s",
+               ("count", _ipv6_failed_endpoints.size())("seconds", GRAPHENE_NET_IPV6_RETRY_SECONDS));
+        _ipv6_disabled_until = now + fc::seconds(GRAPHENE_NET_IPV6_RETRY_SECONDS);
+      }
+    }
+
+    peer_connection_ptr node_impl::get_connection_to_peer_at(const fc::ip::any_endpoint& endpoint)
+    {
+      VERIFY_CORRECT_THREAD();
+      for (const auto* connections : { &_active_connections, &_handshaking_connections })
+        for (const peer_connection_ptr& peer : *connections)
+        {
+          if (peer->get_remote_endpoint() && *peer->get_remote_endpoint() == endpoint)
+            return peer;
+          fc::optional<fc::ip::any_endpoint> listening = peer->get_endpoint_for_connecting();
+          if (listening && *listening == endpoint)
+            return peer;
+        }
+      return peer_connection_ptr();
+    }
+
+    bool node_impl::is_connected_at_alternate_endpoint(const potential_peer_record& record)
+    {
+      VERIFY_CORRECT_THREAD();
+      const fc::time_point now = fc::time_point::now();
+      for (const fc::ip::any_endpoint& alternate : record.alternate_endpoints)
+      {
+        peer_connection_ptr peer = get_connection_to_peer_at(alternate);
+        if (!peer)
+          continue;
+        // a group told by another node counts only once the connected node lists this
+        // endpoint itself: otherwise a node could keep us from connecting to another one
+        if (!record.alternate_endpoints_confirmed &&
+            std::find(peer->listen_endpoints.begin(), peer->listen_endpoints.end(), record.endpoint) == peer->listen_endpoints.end())
+          continue;
+        // An IPv4 address waits for an IPv6 connection to the same node only for a while: a
+        // connection still not up then is likely to fail (happy eyeballs, RFC 8305)
+        if (record.endpoint.is_v4() && alternate.is_v6() &&
+            peer->negotiation_status == peer_connection::connection_negotiation_status::connecting &&
+            now - peer->connection_initiation_time > fc::milliseconds(GRAPHENE_NET_IPV6_FALLBACK_DELAY_MS))
+          continue;
+        return true;
+      }
+      return false;
+    }
+
+    void node_impl::remember_duplicate_endpoint(const peer_connection* peer, const node_id_t& node_id)
+    {
+      VERIFY_CORRECT_THREAD();
+      // We connected to an address and found a node we are already connected to at another one: a
+      // port forwarded to the node that the node itself does not know of (HK publishes 1776 and an
+      // old port), so it is not among the endpoints it lists in its hello. The signed hello proves
+      // it is the same node; without a note the connect loop would retry this address every
+      // 30 seconds for as long as the other connection lasts.
+      if (peer->direction != peer_connection_direction::outbound)
+        return;
+      fc::optional<fc::ip::any_endpoint> endpoint = peer->get_endpoint_for_connecting();
+      peer_connection_ptr connected = get_peer_by_node_id(node_id);
+      if (!endpoint || !connected || connected.get() == peer)
+        return;
+      fc::optional<fc::ip::any_endpoint> connected_endpoint = connected->get_endpoint_for_connecting();
+      if (!connected_endpoint || *connected_endpoint == *endpoint)
+        return;
+      potential_peer_record record = _potential_peer_db.lookup_or_create_entry_for_endpoint(*endpoint);
+      if (std::find(record.alternate_endpoints.begin(), record.alternate_endpoints.end(), *connected_endpoint) ==
+          record.alternate_endpoints.end())
+        record.alternate_endpoints.push_back(*connected_endpoint);
+      record.alternate_endpoints_confirmed = true;
+      _potential_peer_db.update_entry(record);
+      dlog("${endpoint} is node ${id}, connected at ${other}: not retried while that connection lasts",
+           ("endpoint", *endpoint)("id", node_id)("other", *connected_endpoint));
+    }
+
+    void node_impl::remember_listen_endpoints(const peer_connection* peer)
+    {
+      VERIFY_CORRECT_THREAD();
+      // The endpoints a node lists in its own hello belong together: the connect loop then picks
+      // one of them (IPv6 first) instead of connecting to the node twice. An endpoint that does
+      // not work fails and waits like any other.
+      const std::vector<fc::ip::any_endpoint>& endpoints = peer->listen_endpoints;
+      for (const fc::ip::any_endpoint& endpoint : endpoints)
+      {
+        if (endpoint == _actual_listening_endpoint ||
+            std::find(_extra_actual_listening_endpoints.begin(), _extra_actual_listening_endpoints.end(), endpoint) != _extra_actual_listening_endpoints.end() ||
+            std::find(_advertised_listen_endpoints.begin(), _advertised_listen_endpoints.end(), endpoint) != _advertised_listen_endpoints.end())
+          continue; // our own
+        std::vector<fc::ip::any_endpoint> others;
+        for (const fc::ip::any_endpoint& other : endpoints)
+          if (other != endpoint)
+            others.push_back(other);
+        potential_peer_record record = _potential_peer_db.lookup_or_create_entry_for_endpoint(endpoint);
+        if (record.alternate_endpoints != others || !record.alternate_endpoints_confirmed ||
+            record.last_seen_time == fc::time_point_sec())
+        {
+          record.alternate_endpoints = others;
+          record.alternate_endpoints_confirmed = true;
+          _potential_peer_db.update_entry(record);
+        }
+      }
+    }
+
+    peer_connection_ptr node_impl::get_connection_to_endpoint( const fc::ip::any_endpoint& remote_endpoint )
     {
       VERIFY_CORRECT_THREAD();
       for( const peer_connection_ptr& active_peer : _active_connections )
       {
-        fc::optional<fc::ip::endpoint> endpoint_for_this_peer( active_peer->get_remote_endpoint() );
+        fc::optional<fc::ip::any_endpoint> endpoint_for_this_peer( active_peer->get_remote_endpoint() );
         if( endpoint_for_this_peer && *endpoint_for_this_peer == remote_endpoint )
           return active_peer;
       }
       for( const peer_connection_ptr& handshaking_peer : _handshaking_connections )
       {
-        fc::optional<fc::ip::endpoint> endpoint_for_this_peer( handshaking_peer->get_remote_endpoint() );
+        fc::optional<fc::ip::any_endpoint> endpoint_for_this_peer( handshaking_peer->get_remote_endpoint() );
         if( endpoint_for_this_peer && *endpoint_for_this_peer == remote_endpoint )
           return handshaking_peer;
       }
       return peer_connection_ptr();
     }
 
-    bool node_impl::is_connection_to_endpoint_in_progress( const fc::ip::endpoint& remote_endpoint )
+    bool node_impl::is_connection_to_endpoint_in_progress( const fc::ip::any_endpoint& remote_endpoint )
     {
       VERIFY_CORRECT_THREAD();
       return get_connection_to_endpoint( remote_endpoint ) != peer_connection_ptr();
@@ -4341,7 +5126,7 @@ namespace graphene { namespace net { namespace detail {
       else
       {
         // we're the first to try to want to close the connection
-        fc::optional<fc::ip::endpoint> inbound_endpoint = peer_to_disconnect->get_endpoint_for_connecting();
+        fc::optional<fc::ip::any_endpoint> inbound_endpoint = peer_to_disconnect->get_endpoint_for_connecting();
         if (inbound_endpoint)
         {
           fc::optional<potential_peer_record> updated_peer_record = _potential_peer_db.lookup_entry_for_endpoint(*inbound_endpoint);
@@ -4377,7 +5162,7 @@ namespace graphene { namespace net { namespace detail {
         dlog("Disconnecting from ${peer} for ${reason}", ("peer",peer_to_disconnect->get_remote_endpoint()) ("reason",reason_for_disconnect));
     }
 
-    void node_impl::listen_on_endpoint( const fc::ip::endpoint& ep, bool wait_if_not_available )
+    void node_impl::listen_on_endpoint( const fc::ip::any_endpoint& ep, bool wait_if_not_available )
     {
       VERIFY_CORRECT_THREAD();
       _node_configuration.listen_endpoint = ep;
@@ -4395,12 +5180,12 @@ namespace graphene { namespace net { namespace detail {
     void node_impl::listen_on_port( uint16_t port, bool wait_if_not_available )
     {
       VERIFY_CORRECT_THREAD();
-      _node_configuration.listen_endpoint = fc::ip::endpoint( fc::ip::address(), port );
+      _node_configuration.listen_endpoint = fc::ip::any_endpoint( fc::ip::address(), port );
       _node_configuration.wait_if_endpoint_is_busy = wait_if_not_available;
       save_node_configuration();
     }
 
-    fc::ip::endpoint node_impl::get_actual_listening_endpoint() const
+    fc::ip::any_endpoint node_impl::get_actual_listening_endpoint() const
     {
       VERIFY_CORRECT_THREAD();
       return _actual_listening_endpoint;
@@ -4416,12 +5201,26 @@ namespace graphene { namespace net { namespace detail {
 
         peer_status this_peer_status;
         this_peer_status.version = 0;
-        fc::optional<fc::ip::endpoint> endpoint = peer->get_remote_endpoint();
+        fc::optional<fc::ip::any_endpoint> endpoint = peer->get_remote_endpoint();
         if (endpoint)
           this_peer_status.host = *endpoint;
         fc::mutable_variant_object peer_details;
-        peer_details["addr"] = endpoint ? (std::string)*endpoint : std::string();
-        peer_details["addrlocal"] = (std::string)peer->get_local_endpoint();
+        peer_details["addr"] = endpoint ? endpoint->to_string() : std::string();
+        peer_details["addrlocal"] = peer->get_local_endpoint().to_string();
+        // A private address of a peer that lists only public endpoints: a proxy or NAT in front
+        // of us (e.g. Docker passing IPv6 connections over IPv4) hides its real address
+        if (endpoint && (endpoint->get_address().is_private() || endpoint->get_address().is_shared()) &&
+            !peer->listen_endpoints.empty() &&
+            std::all_of(peer->listen_endpoints.begin(), peer->listen_endpoints.end(),
+                        [](const fc::ip::any_endpoint& e) { return e.get_address().is_public(); }))
+          peer_details["via_proxy"] = true;
+        if (!peer->listen_endpoints.empty())
+        {
+          std::vector<std::string> listen_endpoints;
+          for (const fc::ip::any_endpoint& e : peer->listen_endpoints)
+            listen_endpoints.push_back(e.to_string());
+          peer_details["listen_endpoints"] = fc::variant( listen_endpoints, 2 );
+        }
         peer_details["services"] = "00000001";
         peer_details["lastsend"] = peer->get_last_message_sent_time().sec_since_epoch();
         peer_details["lastrecv"] = peer->get_last_message_received_time().sec_since_epoch();
@@ -4434,6 +5233,7 @@ namespace graphene { namespace net { namespace detail {
         peer_details["subver"] = peer->user_agent;
         peer_details["inbound"] = peer->direction == peer_connection_direction::inbound;
         peer_details["firewall_status"] = fc::variant( peer->is_firewalled, 1 );
+        peer_details["transport"] = peer->is_tls() ? peer->tls_version() : std::string("plain");
         peer_details["startingheight"] = "";
         peer_details["banscore"] = "";
         peer_details["syncnode"] = "";
@@ -4637,10 +5437,19 @@ namespace graphene { namespace net { namespace detail {
     {
       VERIFY_CORRECT_THREAD();
       fc::mutable_variant_object info;
-      info["listening_on"] = _actual_listening_endpoint;
+      info["listening_on"] = _actual_listening_endpoint.to_string();
       info["node_public_key"] = fc::variant( _node_public_key, 1 );
       info["node_id"] = fc::variant( _node_id, 1 );
       info["firewalled"] = fc::variant( _is_firewalled, 1 );
+      info["firewalled_v6"] = fc::variant( _is_firewalled_v6, 1 );
+      std::vector<std::string> listening, advertised;
+      for (const fc::ip::any_endpoint& endpoint : get_listening_endpoints())
+        listening.push_back(endpoint.to_string());
+      for (const fc::ip::any_endpoint& endpoint : const_cast<node_impl*>(this)->get_advertised_listen_endpoints())
+        advertised.push_back(endpoint.to_string());
+      info["listen_endpoints"] = fc::variant( listening, 2 );
+      info["advertised_endpoints"] = fc::variant( advertised, 2 );
+      info["ipv6_usable"] = const_cast<node_impl*>(this)->is_ipv6_usable();
       return info;
     }
     fc::variant_object node_impl::network_get_usage_stats() const
@@ -4730,17 +5539,27 @@ namespace graphene { namespace net { namespace detail {
     INVOKE_IN_IMPL(connect_to_p2p_network);
   }
 
-  void node::add_node( const fc::ip::endpoint& ep )
+  void node::add_node( const fc::ip::any_endpoint& ep )
   {
     INVOKE_IN_IMPL(add_node, ep);
   }
 
-  void node::connect_to_endpoint( const fc::ip::endpoint& remote_endpoint )
+  void node::set_p2p_tls_options( const p2p_tls_options& options )
+  {
+    INVOKE_IN_IMPL(set_p2p_tls_options, options);
+  }
+
+  void node::set_peer_transport( const fc::ip::any_endpoint& ep, bool tls, const fc::optional<std::string>& server_name )
+  {
+    INVOKE_IN_IMPL(set_peer_transport, ep, tls, server_name);
+  }
+
+  void node::connect_to_endpoint( const fc::ip::any_endpoint& remote_endpoint )
   {
     INVOKE_IN_IMPL(connect_to_endpoint, remote_endpoint);
   }
 
-  void node::listen_on_endpoint(const fc::ip::endpoint& ep , bool wait_if_not_available)
+  void node::listen_on_endpoint(const fc::ip::any_endpoint& ep , bool wait_if_not_available)
   {
     INVOKE_IN_IMPL(listen_on_endpoint, ep, wait_if_not_available);
   }
@@ -4755,9 +5574,29 @@ namespace graphene { namespace net { namespace detail {
     INVOKE_IN_IMPL(listen_on_port, port, wait_if_not_available);
   }
 
-  fc::ip::endpoint node::get_actual_listening_endpoint() const
+  fc::ip::any_endpoint node::get_actual_listening_endpoint() const
   {
     INVOKE_IN_IMPL(get_actual_listening_endpoint);
+  }
+
+  void node::add_listen_endpoint( const fc::ip::any_endpoint& ep )
+  {
+    INVOKE_IN_IMPL(add_listen_endpoint, ep);
+  }
+
+  std::vector<fc::ip::any_endpoint> node::get_listening_endpoints() const
+  {
+    INVOKE_IN_IMPL(get_listening_endpoints);
+  }
+
+  void node::set_advertised_endpoints( const std::vector<fc::ip::any_endpoint>& endpoints )
+  {
+    INVOKE_IN_IMPL(set_advertised_endpoints, endpoints);
+  }
+
+  void node::set_advertise_ipv6( bool advertise )
+  {
+    INVOKE_IN_IMPL(set_advertise_ipv6, advertise);
   }
 
   std::vector<peer_status> node::get_connected_peers() const

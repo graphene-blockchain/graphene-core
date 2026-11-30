@@ -118,8 +118,8 @@ namespace graphene { namespace net
 #if 0 // this gets too verbose
 #ifndef NDEBUG
       struct scope_logger {
-        fc::optional<fc::ip::endpoint> endpoint;
-        scope_logger(const fc::optional<fc::ip::endpoint>& endpoint) : endpoint(endpoint) { dlog("entering peer_connection::destroy() for peer ${endpoint}", ("endpoint", endpoint)); }
+        fc::optional<fc::ip::any_endpoint> endpoint;
+        scope_logger(const fc::optional<fc::ip::any_endpoint>& endpoint) : endpoint(endpoint) { dlog("entering peer_connection::destroy() for peer ${endpoint}", ("endpoint", endpoint)); }
         ~scope_logger() { dlog("leaving peer_connection::destroy() for peer ${endpoint}", ("endpoint", endpoint)); }
       } send_message_scope_logger(get_remote_endpoint());
 #endif
@@ -202,18 +202,18 @@ namespace graphene { namespace net
         negotiation_status = connection_negotiation_status::accepting;
         _message_connection.accept();           // perform key exchange
         negotiation_status = connection_negotiation_status::accepted;
-        _remote_endpoint = _message_connection.get_socket().remote_endpoint();
+        _remote_endpoint = _message_connection.get_socket().remote_any_endpoint();
 
         // firewall-detecting info is pretty useless for inbound connections, but initialize
         // it the best we can
-        fc::ip::endpoint local_endpoint = _message_connection.get_socket().local_endpoint();
+        fc::ip::any_endpoint local_endpoint = _message_connection.get_socket().local_any_endpoint();
         inbound_address = local_endpoint.get_address();
         inbound_port = local_endpoint.port();
         outbound_port = inbound_port;
 
         their_state = their_connection_state::just_connected;
         our_state = our_connection_state::just_connected;
-        ilog( "established inbound connection from ${remote_endpoint}, sending hello", ("remote_endpoint", _message_connection.get_socket().remote_endpoint() ) );
+        ilog( "established inbound connection from ${remote_endpoint}, sending hello", ("remote_endpoint", _message_connection.get_socket().remote_any_endpoint() ) );
       }
       catch ( const fc::exception& e )
       {
@@ -222,7 +222,7 @@ namespace graphene { namespace net
       }
     }
 
-    void peer_connection::connect_to( const fc::ip::endpoint& remote_endpoint, fc::optional<fc::ip::endpoint> local_endpoint )
+    void peer_connection::connect_to( const fc::ip::any_endpoint& remote_endpoint, fc::optional<fc::ip::any_endpoint> local_endpoint )
     {
       VERIFY_CORRECT_THREAD();
       try
@@ -232,6 +232,7 @@ namespace graphene { namespace net
         direction = peer_connection_direction::outbound;
 
         _remote_endpoint = remote_endpoint;
+        bool bound_to_local_endpoint = false;
         if( local_endpoint )
         {
           // the caller wants us to bind the local side of this socket to a specific ip/port
@@ -241,6 +242,7 @@ namespace graphene { namespace net
           try
           {
             _message_connection.bind( *local_endpoint );
+            bound_to_local_endpoint = true;
           }
           catch ( const fc::canceled_exception& )
           {
@@ -252,7 +254,55 @@ namespace graphene { namespace net
           }
         }
         negotiation_status = connection_negotiation_status::connecting;
-        _message_connection.connect_to( remote_endpoint );
+        bool retried_without_bind = false;
+        for( ;; )
+        {
+          try
+          {
+            _message_connection.connect_to( remote_endpoint );
+            break;
+          }
+          catch ( const fc::canceled_exception& )
+          {
+            throw;
+          }
+          catch ( const p2p_tls_not_supported& )
+          {
+            // An old node answered our ClientHello with its stcp key. With TLS on "auto" talk
+            // to it the old way: on a new connection, since the old node already took the
+            // ClientHello for the start of a key. The node remembers this for the next time.
+            if( tls_fell_back_to_plain || !_tls_context || _tls_context->mode() != p2p_tls_mode::automatic )
+              throw;
+            dlog( "Peer ${remote_endpoint} does not support TLS, reconnecting without it", ("remote_endpoint", remote_endpoint) );
+            tls_fell_back_to_plain = true;
+            _message_connection.get_stcp_socket().set_tls( _tls_context, false );
+          }
+          catch ( const fc::exception& except )
+          {
+            // A successful bind() does not mean connect() can use that local endpoint: while an
+            // earlier connection between the same two endpoints still exists, connect() fails with
+            // "Cannot assign requested address" (EADDRNOTAVAIL). When the network goes down the old
+            // connections stay in FIN_WAIT for minutes (nobody answers the FIN), so the node could
+            // not reconnect to any of the peers it had just lost all at once.
+            // If the TCP connection was never established, retry once from a port the OS picks.
+            // Failures after the TCP connect (in the key exchange) are not retried, nor a connect
+            // that failed because we closed the connection ourselves: the node has already dropped
+            // the peer (e.g. no answer within the handshake timeout), and a retried connection would
+            // belong to no one and stay open for ever.
+            if( !bound_to_local_endpoint || retried_without_bind || tcp_connection_established() ||
+                negotiation_status == connection_negotiation_status::closing )
+              throw;
+            wlog( "Failed to connect to ${remote_endpoint} from local endpoint ${local_endpoint}, retrying from an OS-selected endpoint: ${except}",
+                  ("remote_endpoint", remote_endpoint)("local_endpoint", *local_endpoint)("except", except.to_string()) );
+            retried_without_bind = true;
+          }
+          // A new, unbound socket: the old one is bound, or is the closed side of a connection
+          // whose local endpoint stays in TIME_WAIT
+          fc::tcp_socket& socket = _message_connection.get_socket();
+          socket.close();
+          socket.open_for( remote_endpoint );
+          bound_to_local_endpoint = false;
+        }
         negotiation_status = connection_negotiation_status::connected;
         their_state = their_connection_state::just_connected;
         our_state = our_connection_state::just_connected;
@@ -264,6 +314,37 @@ namespace graphene { namespace net
         throw;
       }
     } // connect_to()
+
+    void peer_connection::set_tls( std::shared_ptr<const tls_context> context, bool outbound_tls,
+                                   const std::string& server_name )
+    {
+      _tls_context = context;
+      tls_fell_back_to_plain = false;
+      _message_connection.get_stcp_socket().set_tls( std::move(context), outbound_tls, server_name );
+    }
+
+    bool peer_connection::is_tls()
+    {
+      return _message_connection.get_stcp_socket().is_tls();
+    }
+
+    std::string peer_connection::tls_version()
+    {
+      return _message_connection.get_stcp_socket().tls_version();
+    }
+
+    bool peer_connection::tcp_connection_established()
+    {
+      try
+      {
+        _message_connection.get_socket().remote_any_endpoint();
+        return true;
+      }
+      catch ( const fc::exception& )
+      {
+        return false;
+      }
+    }
 
     void peer_connection::on_message( message_oriented_connection* originating_connection, const message& received_message )
     {
@@ -428,18 +509,18 @@ namespace graphene { namespace net
       return _message_connection.get_last_message_received_time();
     }
 
-    fc::optional<fc::ip::endpoint> peer_connection::get_remote_endpoint()
+    fc::optional<fc::ip::any_endpoint> peer_connection::get_remote_endpoint()
     {
       VERIFY_CORRECT_THREAD();
       return _remote_endpoint;
     }
-    fc::ip::endpoint peer_connection::get_local_endpoint()
+    fc::ip::any_endpoint peer_connection::get_local_endpoint()
     {
       VERIFY_CORRECT_THREAD();
-      return _message_connection.get_socket().local_endpoint();
+      return _message_connection.get_socket().local_any_endpoint();
     }
 
-    void peer_connection::set_remote_endpoint( fc::optional<fc::ip::endpoint> new_remote_endpoint )
+    void peer_connection::set_remote_endpoint( fc::optional<fc::ip::any_endpoint> new_remote_endpoint )
     {
       VERIFY_CORRECT_THREAD();
       _remote_endpoint = new_remote_endpoint;
@@ -520,11 +601,24 @@ namespace graphene { namespace net
       return firewall_check_state && firewall_check_state->requesting_peer != node_id_t();
     }
 
-    fc::optional<fc::ip::endpoint> peer_connection::get_endpoint_for_connecting() const
+    fc::optional<fc::ip::any_endpoint> peer_connection::get_endpoint_for_connecting() const
     {
-      if (inbound_port)
-        return fc::ip::endpoint(inbound_address, inbound_port);
-      return fc::optional<fc::ip::endpoint>();
+      // For a connection we opened, the address we connected to: that is the record of the
+      // peer database the connect loop retries, of either family. inbound_address and
+      // inbound_port hold our own values until the hello of the peer arrives, and an IPv6
+      // peer can only send 0.0.0.0 there.
+      if (direction == peer_connection_direction::outbound && _remote_endpoint)
+        return _remote_endpoint;
+      // a listening endpoint the peer declared at the address it connected from
+      if (_remote_endpoint)
+        for (const fc::ip::any_endpoint& endpoint : listen_endpoints)
+          if (endpoint.get_address() == _remote_endpoint->get_address())
+            return endpoint;
+      // an unspecified address is what an IPv6 address becomes in the hello of the old format:
+      // an endpoint 0.0.0.0 in the peer database would make the node connect to itself
+      if (inbound_port && !inbound_address.is_unspecified())
+        return fc::ip::any_endpoint(inbound_address, inbound_port);
+      return fc::optional<fc::ip::any_endpoint>();
     }
 
 } } // end namespace graphene::net
