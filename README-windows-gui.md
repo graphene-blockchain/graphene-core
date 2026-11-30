@@ -93,11 +93,24 @@ itself.
 in `config.ini`. Each shows its status: *connected*, *was connected*, *connection failed*, *rejected us*, *handshake
 failed* or *not tried yet*. Hover over a failed status to see why.
 
-**Add seed** adds a node by `host:port`. It is written to `config.ini` in the data folder as `seed-node = host:port`
-and passed to the running node at once. Seeds added this way have a **remove** link.
+**Add seed** adds a node by `host:port`, an IPv6 address in brackets (`[2001:db8::1]:1776`), or as
+`tls://host:port` to connect over TLS right away, with `?sni=name` for a host given as an IP address. It is written to
+`config.ini` in the data folder as `seed-node = …` and passed to the running node at once (an address it does not take is explained under the field); the running node gets only
+the address, so `tls://` and `sni` take effect at its next start (until then it tries TLS anyway and falls back to plain
+for an old node). Seeds added this way have a **remove** link.
 
-**Peers** are the nodes the node is connected to now, with their release and build. The node keeps up to 20
-connections; how many it gets depends on how many nodes are reachable.
+**Peers** are the nodes the node is connected to now, with their release and build. **Transport** is `TLSv1.3` for
+a connection under TLS (both nodes 1.2.2 or later) and `plain` otherwise; a dash for a node before 1.2.2. **Last block**
+is the newest block the node knows the peer has: it follows our own head while we sync from that peer, so it is not the
+peer's head. The node keeps up to 20 connections; how many it gets depends on how many nodes are reachable.
+
+### Status bar and window title
+
+The bar at the bottom of the window shows the app's version, the node's build, the number of peers and how many of them
+are under TLS, and whether the node has a working IPv6 address:
+`Graphene Node GUI 1.0.1 · witness_node 1.2.2-… · peers 3 (TLS 1) · IPv4 + IPv6`. At its right, **−**, the zoom
+and **+** scale the window, as do Ctrl +, Ctrl − and Ctrl 0 (actual size); the window opens at the last zoom. The window title is
+"Graphene Node GUI 1.0.1 · witness_node 1.2.2-…", also in the taskbar.
 
 ### Settings
 
@@ -111,7 +124,8 @@ connections; how many it gets depends on how many nodes are reachable.
   the app then starts in the tray, without its window.
 * **Language**: English or Russian.
 
-At the bottom: the app's version and the node's build, which is also on the "Details" tab of each file's properties.
+The app's version and the node's build are in the window title and the status bar, and on the "Details" tab of each
+file's properties.
 
 ![Versions in the file properties](images/windows-gui/09-file-properties.png)
 
